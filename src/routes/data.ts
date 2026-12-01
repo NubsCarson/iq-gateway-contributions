@@ -1,11 +1,26 @@
 import { Hono } from "hono";
 import { readAsset } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { buildWayfinderHeaders } from "../wayfinder-headers";
 
 export const dataRouter = new Hono();
 
 const dataCache = new MemoryCache<string>(1000);
 const inflight = new Map<string, Promise<string>>();
+
+function jsonDataResponse(rawJson: string, sig: string): Response {
+  const parsed = JSON.parse(rawJson) as { slot?: unknown };
+  const bodyStr = JSON.stringify(parsed);
+  const bodyBuf = Buffer.from(bodyStr, "utf8");
+  const slot = typeof parsed?.slot === "number" ? parsed.slot : undefined;
+  return new Response(new Uint8Array(bodyBuf), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=UTF-8",
+      ...buildWayfinderHeaders({ body: bodyBuf, resolvedId: sig, slot }),
+    },
+  });
+}
 
 dataRouter.get("/:sig", async (c) => {
   const sig = c.req.param("sig");
@@ -21,7 +36,7 @@ dataRouter.get("/:sig", async (c) => {
     // L1: Memory cache
     const cached = dataCache.get(cacheKey);
     if (cached) {
-      return c.json(JSON.parse(cached));
+      return jsonDataResponse(cached, sig);
     }
 
     // L2: Disk cache (keyed with "data:" prefix to avoid collision with /meta cache)
@@ -29,7 +44,7 @@ dataRouter.get("/:sig", async (c) => {
     if (disk) {
       const text = new TextDecoder().decode(disk);
       dataCache.set(cacheKey, text, TTL.META_IMMUTABLE);
-      return c.json(JSON.parse(text));
+      return jsonDataResponse(text, sig);
     }
   }
 
@@ -43,7 +58,7 @@ dataRouter.get("/:sig", async (c) => {
     dataCache.set(cacheKey, result, TTL.META_IMMUTABLE);
     await setDiskCache("meta", cacheKey, Buffer.from(result));
 
-    return c.json(JSON.parse(result));
+    return jsonDataResponse(result, sig);
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : "unknown error";
     if (msg.includes("not found") || msg.includes("instruction not found")) {

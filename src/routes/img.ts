@@ -1,8 +1,10 @@
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { MemoryCache, imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { buildWayfinderHeaders } from "../wayfinder-headers";
 
 export const imgRouter = new Hono();
+const imgSlotCache = new MemoryCache<number>(1000);
 
 imgRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
@@ -11,6 +13,7 @@ imgRouter.get("/:sig", async (c) => {
   if (!sig || sig.length < 80) return c.text("invalid signature", 400);
 
   const cacheKey = `img:${sig}`;
+  let slot: number | null = imgSlotCache.get(sig);
 
   // Check caches
   let buf = imageCache.get(cacheKey);
@@ -24,10 +27,14 @@ imgRouter.get("/:sig", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
+      const asset = await readAsset(sig);
+      if (!asset.data) return c.text("not found", 404);
 
-      buf = decodeAssetData(data);
+      buf = decodeAssetData(asset.data);
+      if (typeof asset.slot === "number") {
+        slot = asset.slot;
+        imgSlotCache.set(sig, asset.slot, TTL.META_IMMUTABLE);
+      }
 
       imageCache.set(cacheKey, buf, TTL.IMAGE);
       await setDiskCache("img", sig, buf);
@@ -66,5 +73,6 @@ imgRouter.get("/:sig", async (c) => {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=31536000, immutable",
     ETag: etag,
+    ...buildWayfinderHeaders({ body: buf, resolvedId: sig, slot }),
   });
 });

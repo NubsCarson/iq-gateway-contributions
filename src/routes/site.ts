@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { buildWayfinderHeaders, sha256Hex } from "../wayfinder-headers";
 
 export const siteRouter = new Hono();
 
@@ -15,35 +16,109 @@ function enqueueRead<T>(fn: () => Promise<T>): Promise<T> {
   return result;
 }
 
-// Normalized internal manifest format.
-export interface Manifest {
-  indexPath: string;
-  files: Record<string, string>; // path -> txId
+export interface ManifestFileMeta {
+  contentType?: string;
+  sha256?: string;
+  slot?: number;
 }
 
-// Gateway format: { index: { path }, paths: { file: { id } } }
-// Iqoogle format: { "file": { txId, hash } }
+export interface ManifestFallback {
+  id: string;
+  status?: number;
+}
+
+// Normalized internal manifest format (v1 + v0.2.0 backwards-compatible).
+export interface Manifest {
+  version?: string;
+  indexPath: string;
+  files: Record<string, string>; // path -> txId
+  fallback?: ManifestFallback;
+  fileMeta?: Record<string, ManifestFileMeta>;
+}
+
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+// Extensions treated as concrete static assets rather than SPA document routes:
+// a missing .js/.css/.png returns strict 404 instead of 200 index.html.
+const ASSET_EXTENSIONS = new Set([
+  "js", "mjs", "css", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg",
+  "ico", "json", "wasm", "map", "woff", "woff2", "ttf", "eot", "mp4",
+  "webm", "mp3", "wav", "ogg", "flac", "pdf", "txt", "xml", "bin", "zip", "gz",
+]);
+
+export function isAssetLikePath(filePath: string): boolean {
+  const clean = filePath.replace(/^\/+/, "");
+  if (!clean) return false;
+  const segment = clean.split("/").pop() ?? "";
+  const dot = segment.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return ASSET_EXTENSIONS.has(segment.slice(dot + 1).toLowerCase());
+}
+
+function parseEntryMeta(entry: Record<string, unknown>): ManifestFileMeta | null {
+  const meta: ManifestFileMeta = {};
+  if (typeof entry.contentType === "string") {
+    const ct = entry.contentType.trim();
+    if (ct && !/[\r\n]/.test(ct)) meta.contentType = ct;
+  }
+  if (typeof entry.sha256 === "string" && SHA256_HEX_RE.test(entry.sha256.trim())) {
+    meta.sha256 = entry.sha256.trim().toLowerCase();
+  }
+  if (typeof entry.slot === "number" && Number.isSafeInteger(entry.slot) && entry.slot >= 0) {
+    meta.slot = entry.slot;
+  }
+  return Object.keys(meta).length > 0 ? meta : null;
+}
+
+// Gateway format: { manifest?, version?, index: { path }, fallback?: { id, status? }, paths: { file: { id, contentType?, sha256?, slot? } } }
+// Iqoogle format: { "file": { txId, hash, contentType?, sha256?, slot? } }
 export function parseManifest(raw: Record<string, unknown>): Manifest {
   const files: Record<string, string> = {};
+  const fileMeta: Record<string, ManifestFileMeta> = {};
   let indexPath = "index.html";
+  const version = typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : undefined;
+
+  let fallback: ManifestFallback | undefined;
+  if (raw.fallback && typeof raw.fallback === "object" && !Array.isArray(raw.fallback)) {
+    const fb = raw.fallback as { id?: unknown; status?: unknown };
+    if (typeof fb.id === "string" && fb.id.trim()) {
+      const status = typeof fb.status === "number" && Number.isInteger(fb.status) && fb.status >= 200 && fb.status <= 599
+        ? fb.status
+        : undefined;
+      fallback = status !== undefined ? { id: fb.id.trim(), status } : { id: fb.id.trim() };
+    }
+  }
 
   if (raw.paths && typeof raw.paths === "object") {
-    const paths = raw.paths as Record<string, { id: string }>;
+    const paths = raw.paths as Record<string, Record<string, unknown> | undefined>;
     for (const [p, entry] of Object.entries(paths)) {
-      if (entry?.id) files[p] = entry.id;
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.id === "string" && entry.id) {
+        files[p] = entry.id;
+      }
+      const meta = parseEntryMeta(entry);
+      if (meta) fileMeta[p] = meta;
     }
     if (raw.index && typeof raw.index === "object" && (raw.index as { path?: string }).path) {
       indexPath = (raw.index as { path: string }).path;
     }
   } else {
     for (const [p, entry] of Object.entries(raw)) {
-      if (entry && typeof entry === "object" && (entry as { txId?: string }).txId) {
+      if (entry && typeof entry === "object" && typeof (entry as { txId?: unknown }).txId === "string" && (entry as { txId: string }).txId) {
         files[p] = (entry as { txId: string }).txId;
+        const meta = parseEntryMeta(entry as Record<string, unknown>);
+        if (meta) fileMeta[p] = meta;
       }
     }
   }
 
-  return { indexPath, files };
+  return {
+    ...(version ? { version } : {}),
+    indexPath,
+    files,
+    ...(fallback ? { fallback } : {}),
+    ...(Object.keys(fileMeta).length > 0 ? { fileMeta } : {}),
+  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -203,9 +278,17 @@ export function buildFileResponse(
   buf: Buffer,
   filePath: string,
   range?: string | null,
+  opts?: {
+    contentType?: string;
+    status?: number;
+    resolvedId?: string;
+    slot?: number | null;
+    resolvedTtlSeconds?: number | null;
+  },
 ): Response {
-  const mime = getMimeType(filePath);
-  const isImmutable = !filePath.endsWith(".html") && !filePath.endsWith(".htm");
+  const mime = opts?.contentType || getMimeType(filePath);
+  const statusOverride = opts?.status;
+  const isImmutable = statusOverride === undefined && !filePath.endsWith(".html") && !filePath.endsWith(".htm");
   const headers: Record<string, string> = {
     "Content-Type": mime,
     "Cache-Control": isImmutable
@@ -218,15 +301,34 @@ export function buildFileResponse(
     ETag: generateETag(buf),
   };
 
-  const parsed = parseRange(range ?? undefined, buf.length);
+  const parsed = statusOverride === undefined || statusOverride === 200
+    ? parseRange(range ?? undefined, buf.length)
+    : null;
   if (parsed) {
     const { start, end } = parsed;
     const slice = buf.subarray(start, end + 1);
     headers["Content-Range"] = `bytes ${start}-${end}/${buf.length}`;
+    if (opts?.resolvedId) {
+      Object.assign(headers, buildWayfinderHeaders({
+        body: slice,
+        resolvedId: opts.resolvedId,
+        slot: opts.slot,
+        resolvedTtlSeconds: opts.resolvedTtlSeconds,
+      }));
+    }
     return new Response(new Uint8Array(slice), { status: 206, headers });
   }
 
-  return new Response(new Uint8Array(buf), { status: 200, headers });
+  if (opts?.resolvedId) {
+    Object.assign(headers, buildWayfinderHeaders({
+      body: buf,
+      resolvedId: opts.resolvedId,
+      slot: opts.slot,
+      resolvedTtlSeconds: opts.resolvedTtlSeconds,
+    }));
+  }
+
+  return new Response(new Uint8Array(buf), { status: statusOverride ?? 200, headers });
 }
 
 export function resolveFile(manifest: Manifest, filePath: string): string | null {
@@ -236,8 +338,15 @@ export function resolveFile(manifest: Manifest, filePath: string): string | null
   return manifest.files[p] ?? null;
 }
 
+function findPathByTxId(manifest: Manifest, txId: string): string | null {
+  for (const [p, id] of Object.entries(manifest.files)) {
+    if (id === txId) return p;
+  }
+  return null;
+}
+
 // Request-scoped helper. No globals. Each call serves files from the manifest
-// passed in — never from any prior request's manifest.
+// passed in, never from any prior request's manifest.
 export async function serveManifestPath(input: {
   manifestSig: string;
   filePath: string;
@@ -245,8 +354,10 @@ export async function serveManifestPath(input: {
   spaFallback?: boolean;
   ifNoneMatch?: string | null;
   range?: string | null;
+  resolvedIdOverride?: string;
+  resolvedTtlSeconds?: number | null;
 }): Promise<Response> {
-  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
+  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range, resolvedIdOverride, resolvedTtlSeconds } = input;
 
   let manifest: Manifest;
   try {
@@ -267,11 +378,25 @@ export async function serveManifestPath(input: {
   const directTxId = resolveFile(lookupManifest, filePath);
   let targetTxId: string | null = directTxId;
   let servePath: string;
+  let responseStatus: number | undefined;
+  const isV2 = Boolean(manifest.version && /^0\.2(\.|$)/.test(manifest.version));
+
   if (directTxId) {
     servePath = filePath === "" || filePath === "/"
       ? effectiveIndex
       : (filePath.startsWith("/") ? filePath.slice(1) : filePath);
-  } else if (spaFallback) {
+  } else if (isAssetLikePath(filePath)) {
+    // Missing static assets (.js/.css/.png/etc.) always return strict 404.
+    return new Response("not found", {
+      status: 404,
+      headers: { "Content-Type": "text/plain" },
+    });
+  } else if (manifest.fallback) {
+    targetTxId = manifest.fallback.id;
+    servePath = findPathByTxId(lookupManifest, targetTxId) ?? effectiveIndex;
+    responseStatus = manifest.fallback.status ?? 200;
+  } else if (!isV2 && spaFallback) {
+    // Legacy v1 manifests preserve extensionless SPA fallback to index.
     targetTxId = resolveFile(lookupManifest, effectiveIndex);
     servePath = effectiveIndex;
   } else {
@@ -298,10 +423,23 @@ export async function serveManifestPath(input: {
     );
   }
 
-  const res = buildFileResponse(buf, servePath, range);
-  // A range request wants bytes, not a 304 — only short-circuit to Not Modified
-  // for full requests.
-  if (res.status !== 206) {
+  const meta = manifest.fileMeta?.[servePath];
+  if (meta?.sha256 && sha256Hex(buf) !== meta.sha256) {
+    return new Response("manifest content integrity check failed", {
+      status: 422,
+      headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+    });
+  }
+
+  const res = buildFileResponse(buf, servePath, range, {
+    contentType: meta?.contentType,
+    status: responseStatus,
+    resolvedId: resolvedIdOverride ?? targetTxId,
+    slot: meta?.slot,
+    resolvedTtlSeconds,
+  });
+  // A range request or non-200 fallback wants the payload, not a 304.
+  if (res.status === 200) {
     const etag = res.headers.get("ETag");
     if (etag && ifNoneMatch === etag) {
       return new Response(null, { status: 304, headers: { ETag: etag } });
@@ -350,9 +488,5 @@ siteRouter.get("/:sig{.+}", async (c) => {
   });
 
   if (response.status === 304) return c.body(null, 304);
-
-  const headers: Record<string, string> = {};
-  response.headers.forEach((v, k) => { headers[k] = v; });
-  const body = await response.arrayBuffer();
-  return c.body(body, response.status as 200 | 206, headers);
+  return response;
 });

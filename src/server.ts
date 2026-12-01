@@ -5,6 +5,7 @@ import { logger } from "hono/logger";
 import { serveStatic } from "hono/bun";
 import { initCacheStore } from "./cache/store";
 import { initChain } from "./chain";
+import { WAYFINDER_EXPOSE_HEADERS } from "./wayfinder-headers";
 import type { Context, Next } from "hono";
 import type { EvmWrapper } from "./chain/wrappers";
 
@@ -61,7 +62,7 @@ function mountDocs(app: Hono<any>, openapiSpec: unknown, title: string): void {
 initChain();
 
 const app = new Hono<{ Variables: { chain?: EvmWrapper; network?: string } }>();
-app.use("*", cors());
+app.use("*", cors({ origin: "*", exposeHeaders: [...WAYFINDER_EXPOSE_HEADERS] }));
 app.use("*", logger());
 
 const port = Number(process.env.PORT) || 3000;
@@ -304,7 +305,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
 
   const r = await import("./routes/index");
   const { serveManifestPath } = await import("./routes/site");
-  const { resolveDomainToSig } = await import("./chain/solana/sns");
+  const { resolveSolSiteTarget } = await import("./chain/solana/sns");
   const { isReservedGatewayPath, normalizeHost, isSafePath } = await import("./site-hosts");
 
   target.route("/meta", r.metaRouter);
@@ -349,24 +350,22 @@ async function bootSolana(target: Hono<any>): Promise<void> {
       if (!host.endsWith(SOL_SITE)) return next();
       const domain = host.slice(0, -SOL_SITE.length);
       if (!domain) return next();
-      const resolved = await resolveDomainToSig(domain);
+      const resolved = await resolveSolSiteTarget(domain);
       if (!resolved) return next();
       if (!isSafePath(c.req.path)) return c.text("bad path", 400);
-      const slash = resolved.indexOf("/");
-      const sig = slash === -1 ? resolved : resolved.slice(0, slash);
-      const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
       const reqPath = c.req.path;
-      const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
+      const filePath = (reqPath === "/" || reqPath === "") && resolved.recordPath ? `/${resolved.recordPath}` : reqPath;
       const response = await serveManifestPath({
-        manifestSig: sig, filePath, spaFallback: true,
+        manifestSig: resolved.sig,
+        filePath,
+        spaFallback: true,
         ifNoneMatch: c.req.header("If-None-Match") ?? null,
         range: c.req.header("Range") ?? null,
+        resolvedIdOverride: resolved.sig,
+        resolvedTtlSeconds: resolved.ttlSeconds,
       });
       if (response.status === 304) return c.body(null, 304);
-      const headers: Record<string, string> = {};
-      response.headers.forEach((v, k) => { headers[k] = v; });
-      const body = await response.arrayBuffer();
-      return c.body(body, response.status as 200 | 206, headers);
+      return response;
     });
 
     target.get("/", homeHandler);
