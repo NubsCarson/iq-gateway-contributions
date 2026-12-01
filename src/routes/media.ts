@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped } from "../cache";
+import { MemoryCache, TTL, deduped, getBlockedContent, blockedContentResponse } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -22,6 +22,8 @@ mediaRouter.get("/:id", async (c) => {
   if (chain.kind === "solana" ? !(id.length >= 80 && isSolanaId(id)) : !isTxHash(id)) {
     return c.json({ error: "invalid transaction ID" }, 400);
   }
+  const blocked = await getBlockedContent(id);
+  if (blocked) return blockedContentResponse(blocked);
   const key = `${chain.network}:media:${id}`;
   let media = cache.get(key);
   if (!media) {

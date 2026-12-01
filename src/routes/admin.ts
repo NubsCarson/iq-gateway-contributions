@@ -7,12 +7,12 @@
 import { Hono } from "hono";
 import { getQueueStats, setQueueConfig } from "../chain/rpc-queue";
 import { isNetworkMode } from "../chain/evm/networks";
-
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+import { blockContent, unblockContent, listBlockedContent, normalizeModerationId } from "../cache/moderation";
 
 export function checkAdminAuth(authHeader: string | undefined): boolean {
+  const token = process.env.ADMIN_TOKEN;
   const presented = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  return !!ADMIN_TOKEN && presented === ADMIN_TOKEN;
+  return !!token && presented === token;
 }
 
 export const adminRouter = new Hono();
@@ -96,6 +96,43 @@ adminRouter.post("/evm-index", async (c) => {
   }
 });
 
+// Local content moderation (HTTP 451 Unavailable For Legal Reasons).
+// PUT    /admin/block-data       { id, reason?, source? }
+// DELETE /admin/block-data/:id
+// GET    /admin/block-data
+
+adminRouter.put("/block-data", async (c) => {
+  let body: Record<string, unknown>;
+  try { body = await c.req.json(); }
+  catch { return c.json({ error: "invalid JSON body" }, 400); }
+  if (!body || typeof body !== "object") return c.json({ error: "expected object body" }, 400);
+
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  if (!id) return c.json({ error: "id is required" }, 400);
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  const source = typeof body.source === "string" ? body.source : "admin";
+
+  const blocked = await blockContent({ id, reason, source });
+  return c.json({ ok: true, blocked });
+});
+
+adminRouter.delete("/block-data/:id", async (c) => {
+  const rawId = c.req.param("id");
+  if (!rawId || !rawId.trim()) return c.json({ error: "id is required" }, 400);
+  const removed = await unblockContent(rawId);
+  return c.json({ ok: true, id: normalizeModerationId(rawId), removed });
+});
+
+adminRouter.get("/block-data", async (c) => {
+  const limit = Number(c.req.query("limit"));
+  const offset = Number(c.req.query("offset"));
+  const items = await listBlockedContent({
+    limit: Number.isFinite(limit) ? limit : undefined,
+    offset: Number.isFinite(offset) ? offset : undefined,
+  });
+  return c.json({ items, count: items.length });
+});
+
 export function isAdminEnabled(): boolean {
-  return !!ADMIN_TOKEN;
+  return !!process.env.ADMIN_TOKEN;
 }

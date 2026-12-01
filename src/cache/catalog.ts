@@ -15,6 +15,7 @@
 
 import type { Database } from "bun:sqlite";
 import { getDb } from "./store";
+import { ensureModerationTable } from "./moderation";
 
 export interface CatalogEntry {
   kind: "dbroot" | "table" | "row";
@@ -119,6 +120,7 @@ export async function searchCatalog(
   if (!term) return [];
   const db = await getDb();
   prepare(db);
+  ensureModerationTable(db);
 
   const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
   const tokens = term.split(/\s+/).filter(Boolean);
@@ -145,6 +147,7 @@ export async function searchCatalog(
       const stmt = db.prepare(
         `SELECT kind, id, network, dbroot, label, snippet, body, 0 AS rank
            FROM catalog_fts WHERE ${where}${kindClause}${netClause}
+           AND id NOT IN (SELECT id FROM blocked_content)
            ORDER BY label LIMIT ?`,
       );
       return stmt.all(...args) as SearchHit[];
@@ -163,6 +166,7 @@ export async function searchCatalog(
   const netClause = opts.network ? " AND network = ?" : "";
   const sql = `SELECT kind, id, network, dbroot, label, snippet, body, rank
          FROM catalog_fts WHERE catalog_fts MATCH ?${kindClause}${netClause}
+         AND id NOT IN (SELECT id FROM blocked_content)
          ORDER BY rank LIMIT ?`;
   const args: (string | number)[] = [safe];
   if (opts.kind) args.push(opts.kind);

@@ -1,6 +1,7 @@
 import { isPreformattedText } from "../../inscription-layout";
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../../cache";
+import { applySandboxHeaders, checkRequestSandbox } from "../../site-sandbox";
 import { escapeMarkup } from "./render";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
@@ -123,6 +124,11 @@ viewRouter.get("/:txHash", async (c) => {
     if (txHash.endsWith(ext)) { txHash = txHash.slice(0, -ext.length); break; }
   }
   if (!isTxHash(txHash)) return c.text("invalid tx hash", 400);
+  const blocked = await getBlockedContent(txHash);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const sandbox = checkRequestSandbox(c.req, "view", txHash);
+  if (sandbox.response) return sandbox.response;
   const chain = c.get("chain");
   const network = c.get("network");
 
@@ -160,8 +166,9 @@ viewRouter.get("/:txHash", async (c) => {
   const etag = chain.generateETag(html);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
 
-  return c.html(html, 200, {
+  const res = c.html(html, 200, {
     "Cache-Control": "public, max-age=300, must-revalidate",
     ETag: etag,
   });
+  return sandbox.sandboxHost ? applySandboxHeaders(res, sandbox.sandboxHost) : res;
 });

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { metaCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import { metaCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
@@ -17,6 +17,8 @@ metaRouter.get("/:txHash", async (c) => {
   let txHash = c.req.param("txHash");
   if (txHash.endsWith(".json")) txHash = txHash.slice(0, -5);
   if (!isTxHash(txHash)) return c.json({ error: "invalid tx hash" }, 400);
+  const blocked = await getBlockedContent(txHash);
+  if (blocked) return blockedContentResponse(blocked);
   const chain = c.get("chain");
   const network = c.get("network");
 

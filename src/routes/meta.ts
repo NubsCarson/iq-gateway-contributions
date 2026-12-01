@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
-import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { metaCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../cache";
 
 export const metaRouter = new Hono();
 
@@ -16,6 +16,9 @@ metaRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
   if (sig.endsWith(".json")) sig = sig.slice(0, -5);
   if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
+
+  const blocked = await getBlockedContent(sig);
+  if (blocked) return blockedContentResponse(blocked);
 
   const fresh = c.req.query("fresh") === "1";
   const cacheKey = `meta:${sig}`;

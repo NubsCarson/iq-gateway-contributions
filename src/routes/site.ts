@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { MemoryCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../cache";
+import { applySandboxHeaders, checkRequestSandbox } from "../site-sandbox";
 
 export const siteRouter = new Hono();
 
@@ -248,6 +249,9 @@ export async function serveManifestPath(input: {
 }): Promise<Response> {
   const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
 
+  const blockedManifest = await getBlockedContent(manifestSig);
+  if (blockedManifest) return blockedContentResponse(blockedManifest);
+
   let manifest: Manifest;
   try {
     manifest = await fetchManifest(manifestSig);
@@ -288,6 +292,9 @@ export async function serveManifestPath(input: {
     });
   }
 
+  const blockedFile = await getBlockedContent(targetTxId);
+  if (blockedFile) return blockedContentResponse(blockedFile);
+
   let buf: Buffer;
   try {
     buf = await fetchFile(targetTxId);
@@ -317,6 +324,8 @@ export async function serveManifestPath(input: {
 siteRouter.get("/:sig/manifest", async (c) => {
   const sig = c.req.param("sig");
   if (sig.length < 80) return c.text("invalid manifest signature", 400);
+  const blocked = await getBlockedContent(sig);
+  if (blocked) return blockedContentResponse(blocked);
   try {
     const manifest = await fetchManifest(sig);
     return c.json({ manifestSig: sig, ...manifest });
@@ -341,6 +350,12 @@ siteRouter.get("/:sig{.+}", async (c) => {
     return c.text("invalid manifest signature", 400);
   }
 
+  const blocked = await getBlockedContent(manifestSig);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const sandbox = checkRequestSandbox(c.req, "site", manifestSig, filePath);
+  if (sandbox.response) return sandbox.response;
+
   const response = await serveManifestPath({
     manifestSig,
     filePath,
@@ -350,9 +365,5 @@ siteRouter.get("/:sig{.+}", async (c) => {
   });
 
   if (response.status === 304) return c.body(null, 304);
-
-  const headers: Record<string, string> = {};
-  response.headers.forEach((v, k) => { headers[k] = v; });
-  const body = await response.arrayBuffer();
-  return c.body(body, response.status as 200 | 206, headers);
+  return sandbox.sandboxHost ? applySandboxHeaders(response, sandbox.sandboxHost) : response;
 });

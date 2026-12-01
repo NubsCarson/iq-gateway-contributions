@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
 import { isPreformattedText } from "../inscription-layout";
 import { RENDER_REVISION, SOLANA_INTERNET_LOGO } from "../branding";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../cache";
+import { applySandboxHeaders, checkRequestSandbox } from "../site-sandbox";
 import { escapeMarkup } from "./render";
 
 export const viewRouter = new Hono();
@@ -250,6 +251,12 @@ viewRouter.get("/:sig", async (c) => {
   }
   if (!sig || sig.length < 80) return c.text("invalid signature", 400);
 
+  const blocked = await getBlockedContent(sig);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const sandbox = checkRequestSandbox(c.req, "view", sig);
+  if (sandbox.response) return sandbox.response;
+
   const cacheKey = `view:${sig}`;
   let buf = imageCache.get(cacheKey);
   if (!buf) {
@@ -283,5 +290,6 @@ viewRouter.get("/:sig", async (c) => {
 
   const etag = generateETag(html);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
-  return c.html(html, 200, { "Cache-Control": "public, max-age=300, must-revalidate", ETag: etag });
+  const res = c.html(html, 200, { "Cache-Control": "public, max-age=300, must-revalidate", ETag: etag });
+  return sandbox.sandboxHost ? applySandboxHeaders(res, sandbox.sandboxHost) : res;
 });

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { readAsset } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped, getBlockedContent, blockedContentResponse } from "../cache";
 
 export const dataRouter = new Hono();
 
@@ -10,6 +10,9 @@ const inflight = new Map<string, Promise<string>>();
 dataRouter.get("/:sig", async (c) => {
   const sig = c.req.param("sig");
   if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
+
+  const blocked = await getBlockedContent(sig);
+  if (blocked) return blockedContentResponse(blocked);
 
   const fresh = c.req.query("fresh") === "1";
   const cacheKey = `data:${sig}`;

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
@@ -10,6 +10,8 @@ imgRouter.get("/:txHash", async (c) => {
   if (txHash.endsWith(".png")) txHash = txHash.slice(0, -4);
   if (txHash.endsWith(".jpg")) txHash = txHash.slice(0, -4);
   if (!isTxHash(txHash)) return c.text("invalid tx hash", 400);
+  const blocked = await getBlockedContent(txHash);
+  if (blocked) return blockedContentResponse(blocked);
   const chain = c.get("chain");
   const network = c.get("network");
 

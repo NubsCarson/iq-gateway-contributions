@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../cache";
 
 export const imgRouter = new Hono();
 
@@ -9,6 +9,9 @@ imgRouter.get("/:sig", async (c) => {
   if (sig.endsWith(".png")) sig = sig.slice(0, -4);
   if (sig.endsWith(".jpg")) sig = sig.slice(0, -4);
   if (!sig || sig.length < 80) return c.text("invalid signature", 400);
+
+  const blocked = await getBlockedContent(sig);
+  if (blocked) return blockedContentResponse(blocked);
 
   const cacheKey = `img:${sig}`;
 

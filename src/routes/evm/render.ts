@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, getBlockedContent, blockedContentResponse } from "../../cache";
+import { applySandboxHeaders, checkRequestSandbox } from "../../site-sandbox";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
@@ -132,6 +133,11 @@ renderRouter.get("/:txHash", async (c) => {
   if (txHash.endsWith(".png")) txHash = txHash.slice(0, -4);
   if (txHash.endsWith(".svg")) txHash = txHash.slice(0, -4);
   if (!isTxHash(txHash)) return c.text("invalid tx hash", 400);
+  const blocked = await getBlockedContent(txHash);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const sandbox = checkRequestSandbox(c.req, "render", txHash);
+  if (sandbox.response) return sandbox.response;
   const chain = c.get("chain");
   const network = c.get("network");
 
@@ -177,9 +183,10 @@ renderRouter.get("/:txHash", async (c) => {
   const etag = chain.generateETag(buf);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
 
-  return c.body(new Uint8Array(buf), 200, {
+  const res = c.body(new Uint8Array(buf), 200, {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=31536000, immutable",
     ETag: etag,
   });
+  return sandbox.sandboxHost ? applySandboxHeaders(res, sandbox.sandboxHost) : res;
 });

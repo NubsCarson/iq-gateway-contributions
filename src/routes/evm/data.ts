@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../../cache";
+import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped, getBlockedContent, blockedContentResponse } from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
@@ -11,6 +11,8 @@ const inflight = new Map<string, Promise<string>>();
 dataRouter.get("/:txHash", async (c) => {
   const txHash = c.req.param("txHash");
   if (!isTxHash(txHash)) return c.json({ error: "invalid tx hash" }, 400);
+  const blocked = await getBlockedContent(txHash);
+  if (blocked) return blockedContentResponse(blocked);
   const chain = c.get("chain");
   const network = c.get("network");
 
