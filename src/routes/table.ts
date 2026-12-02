@@ -7,6 +7,7 @@ import iqlabs from "@iqlabs-official/solana-sdk";
 import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
+import { recordSolanaRows, listSolanaRowSigsByKind, getSolanaScanState, setSolanaScanState } from "../cache/solana-row-index";
 import { invalidateUserAssets } from "./user";
 import { isValidPublicKey } from "../utils";
 
@@ -289,6 +290,7 @@ async function fetchRowsCold(
   // index yet. Stamp them now so future searches find them without us
   // having to walk every row at boot.
   lazyIngestRows(tablePda, rows);
+  recordSolanaRows(tablePda, rows, before).catch(() => {});
 
   return entry;
 }
@@ -375,7 +377,70 @@ async function backgroundRefresh(
   entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
   rowsCache.set(key, entry, ttl);
   setDiskCache("rows", key, entry.json).catch(() => {});
+  recordSolanaRows(tablePda, newRows).catch(() => {});
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
+}
+
+const KIND_SCAN_PAGE_SIZE = 100;
+const MAX_KIND_SCAN_PAGES = 10;
+
+async function handleRowsByKind(
+  c: Context,
+  tablePda: string,
+  kind: string,
+  limit: number,
+  before: string | undefined,
+  fresh: boolean,
+): Promise<Response> {
+  if (kind.length > 64) {
+    return c.json({ error: "invalid kind filter" }, 400);
+  }
+
+  let scannedRpc = false;
+  try {
+    let matchedSigs = fresh ? [] : await listSolanaRowSigsByKind(tablePda, kind, { limit: limit + 1, before });
+    let scanState = await getSolanaScanState(tablePda);
+
+    if (fresh || (matchedSigs.length <= limit && !scanState?.exhausted)) {
+      let cursor: string | undefined = fresh ? undefined : (scanState?.oldestSig ?? undefined);
+      let exhausted = false;
+
+      for (let page = 0; page < MAX_KIND_SCAN_PAGES; page++) {
+        scannedRpc = true;
+        const pageSigs = await fetchRecentSignatures(tablePda, KIND_SCAN_PAGE_SIZE, cursor);
+        if (pageSigs.length === 0) {
+          exhausted = true;
+          break;
+        }
+        const pageRows = await resolveRowsFromSignatures(pageSigs);
+        await recordSolanaRows(tablePda, pageRows, cursor);
+        cursor = pageSigs[pageSigs.length - 1];
+        if (pageSigs.length < KIND_SCAN_PAGE_SIZE) {
+          exhausted = true;
+        }
+        await setSolanaScanState(tablePda, { oldestSig: cursor, exhausted });
+
+        matchedSigs = await listSolanaRowSigsByKind(tablePda, kind, { limit: limit + 1, before });
+        if (exhausted || matchedSigs.length > limit) break;
+      }
+      scanState = await getSolanaScanState(tablePda);
+    }
+
+    const pageSigs = matchedSigs.slice(0, limit);
+    const rows = await resolveRowsFromSignatures(pageSigs);
+    const hasMore = matchedSigs.length > limit || (!scanState?.exhausted && pageSigs.length === limit);
+    const nextCursor = hasMore && pageSigs.length > 0 ? pageSigs[pageSigs.length - 1] : null;
+    const payload = {
+      ...buildRowsResponse(tablePda, rows, limit, before, nextCursor),
+      kind,
+    };
+    const json = JSON.stringify(payload);
+    return respondWithEtag(c, { ...payload, cached: !scannedRpc }, etagFor(json));
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "unknown error";
+    console.error(`[table/rows?kind=${kind}] failed for ${tablePda}:`, message);
+    return c.json({ error: "failed to read table" }, 500);
+  }
 }
 
 tableRouter.get("/:tablePda/rows", async (c) => {
@@ -383,9 +448,14 @@ tableRouter.get("/:tablePda/rows", async (c) => {
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
   const before = c.req.query("before") || undefined;
   const fresh = c.req.query("fresh") === "true";
+  const kind = c.req.query("kind")?.trim() || undefined;
 
   if (!isValidPublicKey(tablePda)) {
     return c.json({ error: "invalid table PDA" }, 400);
+  }
+
+  if (kind) {
+    return handleRowsByKind(c, tablePda, kind, limit, before, fresh);
   }
 
   const key = cacheKey(tablePda, String(limit), before || "");
@@ -992,6 +1062,7 @@ tableRouter.post("/:tablePda/notify", async (c) => {
   }
 
   publishToSubscribers(tablePda, row);
+  recordSolanaRows(tablePda, [row]).catch(() => {});
 
   // Fire-and-forget search index update. We have the row's tablePda but not
   // its dbroot label cheaply — leave that blank and let the periodic backfill
