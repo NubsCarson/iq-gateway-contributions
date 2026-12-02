@@ -19,12 +19,14 @@
 // this serialization — see PR #11 thread.
 
 import { JsonRpcProvider, isAddress, formatEther } from "ethers";
-import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/ethereum-sdk";
 import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
 import { isAlchemyEnabled, alchemyRpcUrl } from "./alchemy";
 import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
+// Value binding prevents Bun mock.module from mutating src/http-etag.ts's live export.
+import { generateETag as httpGenerateETag } from "../../http-etag";
+export const generateETag = httpGenerateETag;
 
 type Row = Record<string, unknown>;
 
@@ -43,10 +45,6 @@ function withSdkLock<T>(network: NetworkMode, rpc: string, fn: () => Promise<T>)
 }
 
 // ─── Pure helpers (chain-agnostic; no network/provider) ──────────────────────
-
-export function generateETag(content: string | Buffer): string {
-  return `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
-}
 
 export function decodeAssetData(data: string): Buffer {
   if (typeof data !== "string") return Buffer.from("");

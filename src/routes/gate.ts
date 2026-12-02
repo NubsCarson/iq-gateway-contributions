@@ -1,6 +1,12 @@
 import { Hono } from "hono";
 import { Connection, PublicKey, LAMPORTS_PER_SOL } from "@solana/web3.js";
-import { getAssociatedTokenAddress, getAccount, TokenAccountNotFoundError } from "@solana/spl-token";
+import {
+  getAssociatedTokenAddress,
+  getAccount,
+  TokenAccountNotFoundError,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
 import { getTableMetaCached } from "../chain/solana";
 import { MemoryCache } from "../cache";
 import { isValidPublicKey } from "../utils";
@@ -8,12 +14,21 @@ import { isValidPublicKey } from "../utils";
 export const gateRouter = new Hono();
 
 const MIN_SOL_FOR_POST = 0.005;
-const GATE_CHECK_TTL = 30_000; // 30s — token balances can change quickly enough
+const GATE_CHECK_TTL = 30_000; // 30s: token balances can change quickly enough
 
 const gateRpc = new Connection(
   process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
 );
 const gateCache = new MemoryCache<string>(2000);
+
+/** Resolve whether a gate mint uses legacy SPL Token or Token-2022. */
+export async function resolveMintTokenProgram(conn: Connection, mintKey: PublicKey): Promise<PublicKey> {
+  const info = await conn.getAccountInfo(mintKey);
+  if (info?.owner?.equals(TOKEN_2022_PROGRAM_ID)) {
+    return TOKEN_2022_PROGRAM_ID;
+  }
+  return TOKEN_PROGRAM_ID;
+}
 
 // GET /gate/:tablePda/check/:wallet
 // Returns the wallet's SOL balance, token balance for the gate mint (if any),
@@ -43,8 +58,10 @@ gateRouter.get("/:tablePda/check/:wallet", async (c) => {
     let meetsToken = true;
     if (meta.gate) {
       try {
-        const ata = await getAssociatedTokenAddress(new PublicKey(meta.gate.mint), walletKey);
-        const account = await getAccount(gateRpc, ata);
+        const mintKey = new PublicKey(meta.gate.mint);
+        const tokenProgramId = await resolveMintTokenProgram(gateRpc, mintKey);
+        const ata = await getAssociatedTokenAddress(mintKey, walletKey, false, tokenProgramId);
+        const account = await getAccount(gateRpc, ata, undefined, tokenProgramId);
         tokenBalance = Number(account.amount);
       } catch (err) {
         // No ATA = zero balance (not an error from the user's perspective)

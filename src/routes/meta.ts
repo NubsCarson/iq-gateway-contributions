@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import { readAsset, generateETag } from "../chain/solana";
+import { readAsset } from "../chain/solana";
 import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { IMMUTABLE_CACHE_CONTROL, generateETag, matchesIfNoneMatch, notModifiedResponse } from "../http-etag";
 
 export const metaRouter = new Hono();
 
@@ -83,10 +84,12 @@ metaRouter.get("/:sig", async (c) => {
 
   const jsonStr = JSON.stringify(metaplex);
   const etag = generateETag(jsonStr);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  if (!fresh && matchesIfNoneMatch(c.req.header("If-None-Match"), etag)) {
+    return notModifiedResponse(etag, IMMUTABLE_CACHE_CONTROL);
+  }
 
   return c.json(metaplex, 200, {
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": IMMUTABLE_CACHE_CONTROL,
     ETag: etag,
   });
 });

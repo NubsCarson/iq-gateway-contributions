@@ -38,3 +38,11 @@ export function isTxHash(s: string): boolean {
 export function isEvmAddress(s: string): boolean {
   return typeof s === "string" && isAddress(s);
 }
+
+/** Parse TABLE_REFRESH_INTERVAL_MS (default 30s, min 50ms for Alpenglow tuning). */
+export function parseTableRefreshIntervalMs(raw = process.env.TABLE_REFRESH_INTERVAL_MS): number {
+  if (!raw || !raw.trim()) return 30_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 50) return 30_000;
+  return Math.floor(parsed);
+}

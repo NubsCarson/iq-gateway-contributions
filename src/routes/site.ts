@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
+import { readAsset, decodeAssetData } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { IMMUTABLE_CACHE_CONTROL, generateETag, matchesIfNoneMatch, notModifiedResponse } from "../http-etag";
 
 export const siteRouter = new Hono();
 
@@ -203,13 +204,14 @@ export function buildFileResponse(
   buf: Buffer,
   filePath: string,
   range?: string | null,
+  immutable?: boolean,
 ): Response {
   const mime = getMimeType(filePath);
-  const isImmutable = !filePath.endsWith(".html") && !filePath.endsWith(".htm");
+  const isImmutable = Boolean(immutable) || (!filePath.endsWith(".html") && !filePath.endsWith(".htm"));
   const headers: Record<string, string> = {
     "Content-Type": mime,
     "Cache-Control": isImmutable
-      ? "public, max-age=31536000, immutable"
+      ? IMMUTABLE_CACHE_CONTROL
       : "public, max-age=300",
     "Access-Control-Allow-Origin": "*",
     // Advertise range support so iOS Safari will stream <video>/<audio> sources.
@@ -237,16 +239,17 @@ export function resolveFile(manifest: Manifest, filePath: string): string | null
 }
 
 // Request-scoped helper. No globals. Each call serves files from the manifest
-// passed in — never from any prior request's manifest.
+// passed in, never from any prior request's manifest.
 export async function serveManifestPath(input: {
   manifestSig: string;
   filePath: string;
   indexPath?: string;
   spaFallback?: boolean;
+  immutable?: boolean;
   ifNoneMatch?: string | null;
   range?: string | null;
 }): Promise<Response> {
-  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
+  const { manifestSig, filePath, indexPath, spaFallback, immutable, ifNoneMatch, range } = input;
 
   let manifest: Manifest;
   try {
@@ -298,13 +301,13 @@ export async function serveManifestPath(input: {
     );
   }
 
-  const res = buildFileResponse(buf, servePath, range);
-  // A range request wants bytes, not a 304 — only short-circuit to Not Modified
+  const res = buildFileResponse(buf, servePath, range, immutable);
+  // A range request wants bytes, not a 304 - only short-circuit to Not Modified
   // for full requests.
   if (res.status !== 206) {
     const etag = res.headers.get("ETag");
-    if (etag && ifNoneMatch === etag) {
-      return new Response(null, { status: 304, headers: { ETag: etag } });
+    if (etag && matchesIfNoneMatch(ifNoneMatch, etag)) {
+      return notModifiedResponse(etag, res.headers.get("Cache-Control") ?? undefined);
     }
   }
   return res;
@@ -345,11 +348,12 @@ siteRouter.get("/:sig{.+}", async (c) => {
     manifestSig,
     filePath,
     spaFallback: true,
+    immutable: true,
     ifNoneMatch: c.req.header("If-None-Match") ?? null,
     range: c.req.header("Range") ?? null,
   });
 
-  if (response.status === 304) return c.body(null, 304);
+  if (response.status === 304) return response;
 
   const headers: Record<string, string> = {};
   response.headers.forEach((v, k) => { headers[k] = v; });

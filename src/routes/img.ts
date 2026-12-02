@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
+import { readAsset, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
 import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { IMMUTABLE_CACHE_CONTROL, generateETag, matchesIfNoneMatch, notModifiedResponse } from "../http-etag";
 
 export const imgRouter = new Hono();
 
@@ -60,11 +61,13 @@ imgRouter.get("/:sig", async (c) => {
   const contentType = detectImageType(buf) || "image/png";
 
   const etag = generateETag(buf);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  if (matchesIfNoneMatch(c.req.header("If-None-Match"), etag)) {
+    return notModifiedResponse(etag, IMMUTABLE_CACHE_CONTROL);
+  }
 
   return c.body(new Uint8Array(buf), 200, {
     "Content-Type": contentType,
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": IMMUTABLE_CACHE_CONTROL,
     ETag: etag,
   });
 });

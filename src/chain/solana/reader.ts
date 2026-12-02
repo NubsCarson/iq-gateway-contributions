@@ -1,7 +1,6 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
-import iqlabs from "@iqlabs-official/solana-sdk";
-import { createHash } from "node:crypto";
+import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
 import bs58 from "bs58";
 import {
   isHeliusEnabled,
@@ -10,7 +9,13 @@ import {
   heliusGetSignatures,
   heliusBatchGetTransactions,
 } from "./helius";
+import { decodeConnectionAccount } from "./meta";
+import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+// Value binding (not `export { ... } from`) prevents Bun mock.module("../src/chain/solana")
+// from mutating src/http-etag.ts's live export across test files.
+import { generateETag as httpGenerateETag } from "../../http-etag";
+export const generateETag = httpGenerateETag;
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -94,11 +99,7 @@ async function withRetry<T>(
   });
 }
 
-// ─── Public API ──────────────────────────────────────────────────────────────
-
-export function generateETag(content: string | Buffer): string {
-  return `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
-}
+// --- Public API ---
 
 export function decodeAssetData(data: string, metadata?: string): Buffer {
   // IQ Git explicitly stores blob contents as base64, including tiny files.
@@ -170,8 +171,176 @@ export async function readUserState(userPubkey: string) {
   return withRetry(() => iqlabs.reader.readUserState(userPubkey));
 }
 
+const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
+const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
+const CODE_IN_NAMES = new Set([
+  "user_inventory_code_in", "user_inventory_code_in_for_free",
+  "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
+]);
+const CONNECTION_ACCOUNT_INDEX: Record<string, number> = {
+  request_connection: 3,
+  manage_connection: 1,
+  wallet_connection_code_in: 7,
+};
+
+function toBase58Key(k: any): string {
+  if (typeof k === "string") return k;
+  if (k && typeof k.toBase58 === "function") return k.toBase58();
+  if (k?.pubkey) return toBase58Key(k.pubkey);
+  return String(k ?? "");
+}
+
+export function collectAccountKeys(tx: any): string[] {
+  const msg = tx?.transaction?.message;
+  if (!msg) return [];
+  if (typeof msg.getAccountKeys === "function") {
+    try {
+      const ak = msg.getAccountKeys(tx.meta?.loadedAddresses ? { accountKeysFromLookups: tx.meta.loadedAddresses } : undefined);
+      const out: string[] = [];
+      for (let i = 0; i < ak.length; i++) {
+        const k = ak.get(i);
+        if (k) out.push(k.toBase58());
+      }
+      if (out.length > 0) return out;
+    } catch {}
+  }
+  const rawKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
+  const out = rawKeys.map(toBase58Key).filter(Boolean);
+  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
+  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
+  return out;
+}
+
+/**
+ * Extract IQ Connection PDA pubkeys from a decoded or raw Solana transaction.
+ * Fixes the SDK bug that read request_connection account index 2 (db_root) instead
+ * of index 3 (connection_table) and skipped manage_connection (index 1).
+ */
+export function extractConnectionPdasFromTx(tx: any): string[] {
+  if (!tx || tx.meta?.err) return [];
+  const msg = tx.transaction?.message;
+  if (!msg) return [];
+
+  const accountKeys = collectAccountKeys(tx);
+  const ixs: Array<{ programIdIndex: number; accountKeyIndexes?: number[]; accounts?: number[]; data: Uint8Array | string }> =
+    msg.compiledInstructions ?? msg.instructions ?? [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  for (const ix of ixs) {
+    if (accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
+    let decoded: { name: string } | null = null;
+    try {
+      const buf = typeof ix.data === "string" ? Buffer.from(bs58.decode(ix.data)) : Buffer.from(ix.data);
+      decoded = instructionCoder.decode(buf);
+    } catch { continue; }
+    if (!decoded) continue;
+
+    const pdaPos = CONNECTION_ACCOUNT_INDEX[decoded.name];
+    if (pdaPos === undefined) continue;
+    const ixAccounts = Array.isArray(ix.accountKeyIndexes)
+      ? ix.accountKeyIndexes
+      : Array.isArray(ix.accounts)
+        ? ix.accounts
+        : [];
+    const keyIndex = ixAccounts[pdaPos];
+    const pda = keyIndex !== undefined ? accountKeys[keyIndex] : undefined;
+    if (pda && !seen.has(pda)) {
+      seen.add(pda);
+      found.push(pda);
+    }
+  }
+  return found;
+}
+
 export async function fetchUserConnections(userPubkey: string) {
-  return withRetry(() => iqlabs.reader.fetchUserConnections(userPubkey, { speed: 'medium' }));
+  const userState = contract.getUserPda(new PublicKey(userPubkey));
+  const sigs = await fetchRecentSignatures(userState.toBase58(), 200);
+  if (sigs.length === 0) return [];
+
+  const pdaTimestamps = new Map<string, number | undefined>();
+
+  if (isHeliusEnabled()) {
+    try {
+      metrics.heliusCalls++;
+      metrics.totalCalls++;
+      const txMap = await heliusBatchGetTransactions(sigs, "interactive");
+      for (const sig of sigs) {
+        const raw = txMap.get(sig);
+        if (!raw) continue;
+        const ts = typeof raw.blockTime === "number" ? raw.blockTime : undefined;
+        for (const pda of extractConnectionPdasFromTx(raw)) {
+          if (!pdaTimestamps.has(pda)) pdaTimestamps.set(pda, ts);
+        }
+      }
+    } catch {
+      // Fall through to individual getTransaction fetches below.
+    }
+  }
+
+  if (pdaTimestamps.size === 0 && !isHeliusEnabled()) {
+    const CONCURRENCY = 5;
+    for (let i = 0; i < sigs.length; i += CONCURRENCY) {
+      const batch = sigs.slice(i, i + CONCURRENCY);
+      const txs = await Promise.allSettled(
+        batch.map((sig) =>
+          withRetry(() => solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 })),
+        ),
+      );
+      for (const settled of txs) {
+        if (settled.status !== "fulfilled" || !settled.value) continue;
+        const tx = settled.value;
+        const ts = typeof tx.blockTime === "number" ? tx.blockTime : undefined;
+        for (const pda of extractConnectionPdasFromTx(tx)) {
+          if (!pdaTimestamps.has(pda)) pdaTimestamps.set(pda, ts);
+        }
+      }
+    }
+  }
+
+  const pdas = Array.from(pdaTimestamps.keys());
+  if (pdas.length === 0) return [];
+
+  const connections: Array<{
+    dbRootId: string;
+    connectionPda: string;
+    partyA: string;
+    partyB: string;
+    status: "pending" | "approved" | "blocked" | "unknown";
+    requester: "a" | "b";
+    blocker: "a" | "b" | "none";
+    lastTimestamp: number;
+    timestamp?: number;
+  }> = [];
+
+  for (let i = 0; i < pdas.length; i += 100) {
+    const batch = pdas.slice(i, i + 100);
+    const infos = await withRetry(() =>
+      solConnection.getMultipleAccountsInfo(batch.map((p) => new PublicKey(p))),
+    );
+    for (let j = 0; j < batch.length; j++) {
+      const info = infos[j];
+      if (!info) continue;
+      try {
+        const meta = decodeConnectionAccount(info.data);
+        connections.push({
+          dbRootId: meta.dbRootId,
+          connectionPda: batch[j],
+          partyA: meta.partyA,
+          partyB: meta.partyB,
+          status: meta.status,
+          requester: meta.requester,
+          blocker: meta.blocker,
+          lastTimestamp: meta.lastTimestamp,
+          timestamp: pdaTimestamps.get(batch[j]),
+        });
+      } catch {
+        // Skip accounts that are not valid Connection PDAs.
+      }
+    }
+  }
+
+  return connections;
 }
 
 export async function fetchRecentSignatures(
@@ -269,17 +438,6 @@ export async function readSingleRow(
     }
   });
 }
-
-// Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
-
-const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
-import { contract } from "@iqlabs-official/solana-sdk";
-import { recordSignerSig } from "./signer-index";
-const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
-const CODE_IN_NAMES = new Set([
-  "user_inventory_code_in", "user_inventory_code_in_for_free",
-  "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
-]);
 
 // Returns the decoded row when the fast path can handle it, otherwise returns
 // the onChainPath we observed so the SDK fallback can stamp it on the result.

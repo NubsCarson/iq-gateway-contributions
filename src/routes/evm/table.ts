@@ -10,6 +10,7 @@ import { Hono, type Context } from "hono";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
 import { createHash } from "node:crypto";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../../cache";
+import { parseTableRefreshIntervalMs } from "../../utils";
 import { ingestRow } from "../../cache/catalog-ingest.evm";
 import {
   recordRows, listIndexedRows, listThreadFeed, getIndexState, rowIndexStats,
@@ -78,7 +79,7 @@ function respondWithEtag(c: Context, body: Record<string, unknown>, etag: string
 }
 
 const lastRefresh = new Map<string, number>();
-const REFRESH_INTERVAL = 30_000;
+const REFRESH_INTERVAL = parseTableRefreshIntervalMs();
 
 function shouldRefresh(key: string): boolean {
   const now = Date.now();

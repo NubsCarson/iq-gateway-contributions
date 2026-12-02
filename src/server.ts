@@ -362,7 +362,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
         ifNoneMatch: c.req.header("If-None-Match") ?? null,
         range: c.req.header("Range") ?? null,
       });
-      if (response.status === 304) return c.body(null, 304);
+      if (response.status === 304) return response;
       const headers: Record<string, string> = {};
       response.headers.forEach((v, k) => { headers[k] = v; });
       const body = await response.arrayBuffer();

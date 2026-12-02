@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import { readAsset, generateETag } from "../chain/solana";
+import { readAsset } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { IMMUTABLE_CACHE_CONTROL, generateETag, matchesIfNoneMatch, notModifiedResponse } from "../http-etag";
 
 export const tokenMetaRouter = new Hono();
 
@@ -61,13 +62,15 @@ tokenMetaRouter.get("/:sig", async (c) => {
   }
 
   const etag = generateETag(body);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  if (!fresh && matchesIfNoneMatch(c.req.header("If-None-Match"), etag)) {
+    return notModifiedResponse(etag, IMMUTABLE_CACHE_CONTROL);
+  }
 
-  // Body is returned verbatim — the inscribed bytes are the response.
+  // Body is returned verbatim - the inscribed bytes are the response.
   return c.body(body, 200, {
     "Content-Type": "application/json",
     "Access-Control-Allow-Origin": "*",
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": IMMUTABLE_CACHE_CONTROL,
     ETag: etag,
   });
 });

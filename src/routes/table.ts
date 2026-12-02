@@ -8,7 +8,7 @@ import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readM
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
-import { isValidPublicKey } from "../utils";
+import { isValidPublicKey, parseTableRefreshIntervalMs } from "../utils";
 
 export const tableRouter = new Hono();
 
@@ -63,12 +63,14 @@ function respondWithEtag(c: Context, body: Record<string, unknown>, etag: string
   return c.json(body);
 }
 
-// ─── Throttled background refresh ────────────────────────────────────────────
+// --- Throttled background refresh ---
 // Only allow one background refresh per key per interval.
 // Prevents thundering herd when many clients poll the same head page.
+// Configurable via TABLE_REFRESH_INTERVAL_MS (default 30000ms; supports
+// post-Alpenglow ~150ms tuning down to a 50ms floor).
 
 const lastRefresh = new Map<string, number>();
-const REFRESH_INTERVAL = 30_000; // Min 30s between background refreshes per key
+const REFRESH_INTERVAL = parseTableRefreshIntervalMs();
 
 function shouldRefresh(key: string): boolean {
   const now = Date.now();
@@ -375,6 +377,10 @@ async function backgroundRefresh(
   entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
   rowsCache.set(key, entry, ttl);
   setDiskCache("rows", key, entry.json).catch(() => {});
+  // Fan out externally written rows (CLI/SDK writes that skip /notify) to SSE subscribers oldest-first.
+  for (let i = newRows.length - 1; i >= 0; i--) {
+    publishToSubscribers(tablePda, newRows[i]);
+  }
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
