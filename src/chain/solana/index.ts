@@ -3,3 +3,4 @@ export { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress } from "./
 export { getSignerSigs } from "./signer-index";
 export { readTableMeta, getTableMetaCached } from "./meta";
 export { enqueueRpc, getQueueStats, getQueueConfig, setQueueConfig, type Priority } from "../rpc-queue";
+export { hedgedRead, parseHedgeConfig } from "./hedge";

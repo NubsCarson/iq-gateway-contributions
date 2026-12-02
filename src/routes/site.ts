@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { applySitePolicyHeaders, parseSitePolicy, type SitePolicy } from "../site-policy";
 
 export const siteRouter = new Hono();
 
@@ -19,31 +20,51 @@ function enqueueRead<T>(fn: () => Promise<T>): Promise<T> {
 export interface Manifest {
   indexPath: string;
   files: Record<string, string>; // path -> txId
+  sitePolicy?: SitePolicy;
 }
 
-// Gateway format: { index: { path }, paths: { file: { id } } }
-// Iqoogle format: { "file": { txId, hash } }
+// Gateway format: { index: { path }, paths: { file: { id } }, "_site.json"?: {...} }
+// Iqoogle format: { "file": { txId, hash }, "_site.json"?: {...} }
 export function parseManifest(raw: Record<string, unknown>): Manifest {
   const files: Record<string, string> = {};
   let indexPath = "index.html";
+  let sitePolicy: SitePolicy | null = null;
 
   if (raw.paths && typeof raw.paths === "object") {
-    const paths = raw.paths as Record<string, { id: string }>;
+    const paths = raw.paths as Record<string, { id?: unknown } | undefined>;
     for (const [p, entry] of Object.entries(paths)) {
-      if (entry?.id) files[p] = entry.id;
+      if (typeof entry?.id === "string" && entry.id) files[p] = entry.id;
     }
     if (raw.index && typeof raw.index === "object" && (raw.index as { path?: string }).path) {
       indexPath = (raw.index as { path: string }).path;
     }
+    if (Object.hasOwn(raw, "_site.json")) {
+      const inlinePolicy = raw["_site.json"];
+      if (typeof inlinePolicy === "string" || (inlinePolicy && typeof inlinePolicy === "object")) {
+        sitePolicy = parseSitePolicy(inlinePolicy as string | Record<string, unknown>);
+      }
+    }
   } else {
     for (const [p, entry] of Object.entries(raw)) {
-      if (entry && typeof entry === "object" && (entry as { txId?: string }).txId) {
+      if (p === "_site.json") {
+        if (entry && typeof entry === "object" && typeof (entry as { txId?: unknown }).txId === "string" && (entry as { txId: string }).txId) {
+          files[p] = (entry as { txId: string }).txId;
+        } else if (typeof entry === "string" || (entry && typeof entry === "object")) {
+          sitePolicy = parseSitePolicy(entry as string | Record<string, unknown>);
+        }
+        continue;
+      }
+      if (entry && typeof entry === "object" && typeof (entry as { txId?: unknown }).txId === "string" && (entry as { txId: string }).txId) {
         files[p] = (entry as { txId: string }).txId;
       }
     }
   }
 
-  return { indexPath, files };
+  return {
+    indexPath,
+    files,
+    ...(sitePolicy ? { sitePolicy } : {}),
+  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -208,6 +229,7 @@ export function buildFileResponse(
   const isImmutable = !filePath.endsWith(".html") && !filePath.endsWith(".htm");
   const headers: Record<string, string> = {
     "Content-Type": mime,
+    "X-Content-Type-Options": "nosniff",
     "Cache-Control": isImmutable
       ? "public, max-age=31536000, immutable"
       : "public, max-age=300",
@@ -229,15 +251,24 @@ export function buildFileResponse(
   return new Response(new Uint8Array(buf), { status: 200, headers });
 }
 
+function plainSiteResponse(body: string, status: number): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
 export function resolveFile(manifest: Manifest, filePath: string): string | null {
   let p = filePath;
   if (!p || p === "/") p = manifest.indexPath;
   if (p.startsWith("/")) p = p.slice(1);
-  return manifest.files[p] ?? null;
+  return Object.hasOwn(manifest.files, p) && typeof manifest.files[p] === "string"
+    ? manifest.files[p]
+    : null;
 }
 
 // Request-scoped helper. No globals. Each call serves files from the manifest
-// passed in — never from any prior request's manifest.
+// passed in, never from any prior request's manifest.
 export async function serveManifestPath(input: {
   manifestSig: string;
   filePath: string;
@@ -245,17 +276,26 @@ export async function serveManifestPath(input: {
   spaFallback?: boolean;
   ifNoneMatch?: string | null;
   range?: string | null;
+  origin?: string | null;
 }): Promise<Response> {
-  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
+  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range, origin } = input;
 
   let manifest: Manifest;
   try {
     manifest = await fetchManifest(manifestSig);
   } catch (e) {
-    return new Response(
-      `manifest error: ${e instanceof Error ? e.message : "unknown"}`,
-      { status: 404, headers: { "Content-Type": "text/plain" } },
-    );
+    return plainSiteResponse(`manifest error: ${e instanceof Error ? e.message : "unknown"}`, 404);
+  }
+
+  let policy: SitePolicy | null = manifest.sitePolicy ?? null;
+  if (!policy && Object.hasOwn(manifest.files, "_site.json")) {
+    const policyTxId = manifest.files["_site.json"];
+    if (typeof policyTxId === "string") {
+      try {
+        const policyBuf = await fetchFile(policyTxId);
+        policy = parseSitePolicy(policyBuf);
+      } catch {}
+    }
   }
 
   const effectiveIndex = indexPath ?? manifest.indexPath;
@@ -271,40 +311,48 @@ export async function serveManifestPath(input: {
     servePath = filePath === "" || filePath === "/"
       ? effectiveIndex
       : (filePath.startsWith("/") ? filePath.slice(1) : filePath);
-  } else if (spaFallback) {
+  } else if (policy?.spaFallback === false) {
+    return plainSiteResponse("not found", 404);
+  } else if (typeof policy?.spaFallback === "string") {
+    servePath = policy.spaFallback;
+    targetTxId = resolveFile(lookupManifest, servePath);
+  } else if (policy?.spaFallback === true || spaFallback) {
     targetTxId = resolveFile(lookupManifest, effectiveIndex);
     servePath = effectiveIndex;
   } else {
-    return new Response("not found", {
-      status: 404,
-      headers: { "Content-Type": "text/plain" },
-    });
+    return plainSiteResponse("not found", 404);
   }
 
   if (!targetTxId) {
-    return new Response("not found", {
-      status: 404,
-      headers: { "Content-Type": "text/plain" },
-    });
+    return plainSiteResponse("not found", 404);
   }
 
   let buf: Buffer;
   try {
     buf = await fetchFile(targetTxId);
   } catch (e) {
-    return new Response(
-      `file error: ${e instanceof Error ? e.message : "unknown"}`,
-      { status: 500, headers: { "Content-Type": "text/plain" } },
-    );
+    return plainSiteResponse(`file error: ${e instanceof Error ? e.message : "unknown"}`, 500);
   }
 
   const res = buildFileResponse(buf, servePath, range);
-  // A range request wants bytes, not a 304 — only short-circuit to Not Modified
+  applySitePolicyHeaders(res.headers, policy, origin);
+
+  // A range request wants bytes, not a 304, so only short-circuit to Not Modified
   // for full requests.
   if (res.status !== 206) {
     const etag = res.headers.get("ETag");
     if (etag && ifNoneMatch === etag) {
-      return new Response(null, { status: 304, headers: { ETag: etag } });
+      const notModHeaders: Record<string, string> = {
+        ETag: etag,
+        "X-Content-Type-Options": "nosniff",
+      };
+      const cc = res.headers.get("Cache-Control");
+      if (cc) notModHeaders["Cache-Control"] = cc;
+      const vary = res.headers.get("Vary");
+      if (vary) notModHeaders.Vary = vary;
+      const acao = res.headers.get("Access-Control-Allow-Origin");
+      if (acao) notModHeaders["Access-Control-Allow-Origin"] = acao;
+      return new Response(null, { status: 304, headers: notModHeaders });
     }
   }
   return res;
@@ -347,12 +395,8 @@ siteRouter.get("/:sig{.+}", async (c) => {
     spaFallback: true,
     ifNoneMatch: c.req.header("If-None-Match") ?? null,
     range: c.req.header("Range") ?? null,
+    origin: c.req.header("Origin") ?? null,
   });
 
-  if (response.status === 304) return c.body(null, 304);
-
-  const headers: Record<string, string> = {};
-  response.headers.forEach((v, k) => { headers[k] = v; });
-  const body = await response.arrayBuffer();
-  return c.body(body, response.status as 200 | 206, headers);
+  return response;
 });

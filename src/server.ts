@@ -61,7 +61,16 @@ function mountDocs(app: Hono<any>, openapiSpec: unknown, title: string): void {
 initChain();
 
 const app = new Hono<{ Variables: { chain?: EvmWrapper; network?: string } }>();
-app.use("*", cors());
+const defaultCors = cors();
+app.use("*", async (c, next) => {
+  if (c.req.method === "OPTIONS") return defaultCors(c, next);
+  await next();
+  const vary = c.res.headers.get("Vary") ?? "";
+  const hasOriginScopedCors = vary.toLowerCase().split(",").some((v) => v.trim() === "origin");
+  if (!hasOriginScopedCors && !c.res.headers.has("Access-Control-Allow-Origin")) {
+    c.res.headers.set("Access-Control-Allow-Origin", "*");
+  }
+});
 app.use("*", logger());
 
 const port = Number(process.env.PORT) || 3000;
@@ -357,16 +366,12 @@ async function bootSolana(target: Hono<any>): Promise<void> {
       const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
       const reqPath = c.req.path;
       const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
-      const response = await serveManifestPath({
+      return serveManifestPath({
         manifestSig: sig, filePath, spaFallback: true,
         ifNoneMatch: c.req.header("If-None-Match") ?? null,
         range: c.req.header("Range") ?? null,
+        origin: c.req.header("Origin") ?? null,
       });
-      if (response.status === 304) return c.body(null, 304);
-      const headers: Record<string, string> = {};
-      response.headers.forEach((v, k) => { headers[k] = v; });
-      const body = await response.arrayBuffer();
-      return c.body(body, response.status as 200 | 206, headers);
     });
 
     target.get("/", homeHandler);

@@ -11,12 +11,23 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { createAbortableFetch, hedgedRead, parseHedgeConfig, runWithRpcSignal } from "./hedge";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
+const HEDGE_CONFIG = parseHedgeConfig();
+const abortableFetch = createAbortableFetch();
+
+function makeConnection(url: string): Connection {
+  return new Connection(url, { fetch: abortableFetch });
+}
 
 iqlabs.setRpcUrl(PRIMARY_RPC);
-let solConnection = new Connection(PRIMARY_RPC);
+let solConnection = makeConnection(PRIMARY_RPC);
+const BACKUP_CONNECTION: Connection | null =
+  HEDGE_CONFIG.backupRpcUrl && HEDGE_CONFIG.backupRpcUrl !== PRIMARY_RPC
+    ? makeConnection(HEDGE_CONFIG.backupRpcUrl)
+    : null;
 const assetReadRps = process.env.SOLANA_ASSET_READ_RPS === undefined
   ? undefined : Number(process.env.SOLANA_ASSET_READ_RPS);
 if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRps <= 0)) {
@@ -24,10 +35,10 @@ if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRp
 }
 
 if (isHeliusEnabled()) {
-  console.log("[reader] Helius RPC enabled — using batch transactions + enhanced endpoints");
+  console.log("[reader] Helius RPC enabled - using batch transactions + enhanced endpoints");
 }
 
-// ─── RPC metrics ─────────────────────────────────────────────────────────────
+// RPC metrics
 
 const metrics = {
   totalCalls: 0,
@@ -35,12 +46,14 @@ const metrics = {
   errors: 0,
   fallbacks: 0,
   heliusCalls: 0,
+  hedgedCalls: 0,
 };
 
 export function getRpcMetrics() {
   return {
     ...metrics,
     heliusEnabled: isHeliusEnabled(),
+    hedgeDelayMs: BACKUP_CONNECTION ? HEDGE_CONFIG.delayMs : 0,
     queue: getQueueStats(),
   };
 }
@@ -77,12 +90,12 @@ async function withRetry<T>(
           metrics.fallbacks++;
           console.warn(`[reader] Primary RPC failed (${msg}), trying fallback`);
           iqlabs.setRpcUrl(FALLBACK_RPC);
-          solConnection = new Connection(FALLBACK_RPC);
+          solConnection = makeConnection(FALLBACK_RPC);
           try {
             return await fn();
           } finally {
             iqlabs.setRpcUrl(PRIMARY_RPC);
-            solConnection = new Connection(PRIMARY_RPC);
+            solConnection = makeConnection(PRIMARY_RPC);
           }
         }
 
@@ -91,6 +104,34 @@ async function withRetry<T>(
       }
     }
     throw new Error("unreachable");
+  });
+}
+
+function readRpc<T>(
+  fn: (conn: Connection) => Promise<T>,
+  priority: Priority = "interactive",
+  isValid?: (value: T) => boolean,
+): Promise<T> {
+  if (!BACKUP_CONNECTION) {
+    return withRetry(() => fn(solConnection), priority);
+  }
+  const backup = BACKUP_CONNECTION;
+  return enqueueRpc(priority, async () => {
+    metrics.totalCalls++;
+    try {
+      return await hedgedRead(
+        (signal) => runWithRpcSignal(signal, () => fn(solConnection)),
+        (signal) => {
+          metrics.hedgedCalls++;
+          return runWithRpcSignal(signal, () => fn(backup));
+        },
+        HEDGE_CONFIG.delayMs,
+        isValid,
+      );
+    } catch (e) {
+      metrics.errors++;
+      throw e;
+    }
   });
 }
 
@@ -139,8 +180,10 @@ export function detectImageType(buf: Buffer): string | null {
 }
 
 export async function readAsset(txSig: string) {
-  const tx = await withRetry(() =>
-    solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+  const tx = await readRpc(
+    (conn) => conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+    "interactive",
+    (v) => v !== null,
   );
   if (!tx) throw new Error("transaction not found");
 
@@ -189,8 +232,8 @@ export async function fetchRecentSignatures(
     }
   }
 
-  return withRetry(async () => {
-    const sigs = await solConnection.getSignaturesForAddress(
+  return readRpc(async (conn) => {
+    const sigs = await conn.getSignaturesForAddress(
       new PublicKey(tablePda), { limit, ...(before && { before }) },
     );
     return sigs.map((s: { signature: string }) => s.signature);
@@ -248,26 +291,30 @@ export async function readSingleRow(
   sig: string,
   preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
 ): Promise<Record<string, unknown> | null> {
-  return withRetry(async () => {
-    try {
-      // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
-      // undecodable path (see readMultipleRows fallback).
-      const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
-      const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
-        needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
-      ]);
-      const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
-      const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
-      return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes("instruction not found")) {
-        return null;
-      }
-      throw err;
+  // Skip getTransaction when the caller already pulled signer+blockTime from
+  // a Helius raw tx, killing one redundant RPC on the Helius-succeeded-but-
+  // undecodable path (see readMultipleRows fallback).
+  const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
+  try {
+    const [codeIn, tx] = await Promise.all([
+      withRetry(() => iqlabs.reader.readCodeIn(sig)),
+      needTx
+        ? readRpc(
+            (conn) => conn.getTransaction(sig, { maxSupportedTransactionVersion: 1 }),
+            "interactive",
+            (v) => v !== null,
+          )
+        : Promise.resolve(null),
+    ]);
+    const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
+    const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
+    return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("instruction not found")) {
+      return null;
     }
-  });
+    throw err;
+  }
 }
 
 // Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
