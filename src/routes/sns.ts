@@ -28,23 +28,19 @@ import {
 import { MemoryCache } from "../cache";
 import { isSafePath } from "../site-hosts";
 
-interface SnsRouterDeps {
-  resolveDomainPointerMeta?: (label: string, fresh?: boolean) => Promise<ResolvedSnsPointer | null>;
-  resolveSolSiteTarget?: (label: string, fresh?: boolean) => Promise<ResolvedSolSite | null>;
-  resolveDomainOwner?: (domain: string, fresh?: boolean) => Promise<string | null>;
-  resolveDomainRecord?: (domain: string, fresh?: boolean) => Promise<string | null>;
-  resolveDomainUrl?: (domain: string, fresh?: boolean) => Promise<string | null>;
+function formatLabelKey(parsed: { domain: string; undername: string | null }): string {
+  return parsed.undername ? `${parsed.undername}_${parsed.domain}` : parsed.domain;
 }
 
-export function createSnsRouter(deps: SnsRouterDeps = {}): Hono {
+export function createSnsRouter(deps: {
+  resolveDomainPointerMeta?: (label: string, fresh?: boolean) => Promise<ResolvedSnsPointer | null>;
+  resolveSolSiteTarget?: (label: string, fresh?: boolean) => Promise<ResolvedSolSite | null>;
+} = {}): Hono {
   const router = new Hono();
   const tlsNegativeCache = new MemoryCache<true>(5000);
 
   const getPointerMeta = deps.resolveDomainPointerMeta ?? resolveDomainPointerMeta;
   const getSiteTarget = deps.resolveSolSiteTarget ?? resolveSolSiteTarget;
-  const getOwner = deps.resolveDomainOwner ?? resolveDomainOwner;
-  const getRecord = deps.resolveDomainRecord ?? resolveDomainRecord;
-  const getUrl = deps.resolveDomainUrl ?? resolveDomainUrl;
 
   router.get("/tls-check", async (c) => {
     const host = (c.req.query("domain") ?? "").toLowerCase().trim();
@@ -53,7 +49,7 @@ export function createSnsRouter(deps: SnsRouterDeps = {}): Hono {
     const parsed = parseSolSiteLabel(rawLabel);
     if (!parsed) return c.text("not a sol.site host", 403);
 
-    const cacheKey = parsed.undername ? `${parsed.undername}_${parsed.domain}` : parsed.domain;
+    const cacheKey = formatLabelKey(parsed);
     if (tlsNegativeCache.get(cacheKey)) {
       return c.text("no pointer record", 403);
     }
@@ -80,7 +76,7 @@ export function createSnsRouter(deps: SnsRouterDeps = {}): Hono {
     const parsed = parseSolSiteLabel(raw);
     if (!parsed) return c.text("invalid domain", 400);
     const fresh = c.req.query("fresh") === "1";
-    const lookupKey = parsed.undername ? `${parsed.undername}_${parsed.domain}` : parsed.domain;
+    const lookupKey = formatLabelKey(parsed);
     try {
       const resolved = await getPointerMeta(lookupKey, fresh);
       if (!resolved) {
@@ -114,7 +110,7 @@ export function createSnsRouter(deps: SnsRouterDeps = {}): Hono {
     if (!domain) return c.text("missing domain", 400);
     const fresh = c.req.query("fresh") === "1";
     try {
-      const url = await getUrl(domain, fresh);
+      const url = await resolveDomainUrl(domain, fresh);
       return c.json({ domain: `${domain}.sol`, url });
     } catch {
       return c.json({ error: "SNS lookup failed (RPC)" }, 503);
@@ -127,8 +123,8 @@ export function createSnsRouter(deps: SnsRouterDeps = {}): Hono {
     const fresh = c.req.query("fresh") === "1";
 
     const [ownerR, recordR] = await Promise.allSettled([
-      getOwner(domain, fresh),
-      getRecord(domain, fresh),
+      resolveDomainOwner(domain, fresh),
+      resolveDomainRecord(domain, fresh),
     ]);
     if (ownerR.status === "rejected" || recordR.status === "rejected") {
       return c.json({ error: "SNS lookup failed (RPC)" }, 503);
@@ -159,8 +155,7 @@ async function redirectFor(
   if (!parsed) return c.text("missing domain", 400);
   if (!isSafePath(rest)) return c.text("unsafe path", 400);
 
-  const lookupKey = parsed.undername ? `${parsed.undername}_${parsed.domain}` : parsed.domain;
-  const resolved = await getSiteTarget(lookupKey);
+  const resolved = await getSiteTarget(formatLabelKey(parsed));
   if (!resolved) {
     return c.text(
       `no IQ record found on ${parsed.domain}.sol: set the URL or TXT record to https://gateway.iqlabs.dev/site/<your-sig>/`,

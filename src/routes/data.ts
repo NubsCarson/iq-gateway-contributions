@@ -10,8 +10,7 @@ const inflight = new Map<string, Promise<string>>();
 
 function jsonDataResponse(rawJson: string, sig: string): Response {
   const parsed = JSON.parse(rawJson) as { slot?: unknown };
-  const bodyStr = JSON.stringify(parsed);
-  const bodyBuf = Buffer.from(bodyStr, "utf8");
+  const bodyBuf = Buffer.from(rawJson, "utf8");
   const slot = typeof parsed?.slot === "number" ? parsed.slot : undefined;
   return new Response(new Uint8Array(bodyBuf), {
     status: 200,

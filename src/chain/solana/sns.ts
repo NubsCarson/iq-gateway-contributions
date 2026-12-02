@@ -103,7 +103,7 @@ function parseJsonEntry(entry: unknown, parentTtl: number): ParsedSnsTarget | nu
     return parsePlainTarget(entry.trim(), parentTtl);
   }
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-  const obj = entry as Record<string, unknown>;
+  const obj = entry as { [key: string]: unknown };
   const ttlSeconds = clampSnsTtlSeconds(obj.ttl ?? obj.ttlSeconds, parentTtl);
   const rawTarget =
     (typeof obj.id === "string" && obj.id.trim()) ||
@@ -136,13 +136,13 @@ export function parseSnsRecordValue(raw: string, undername?: string | null): Par
 
   if (trimmed.startsWith("{")) {
     try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const obj = JSON.parse(trimmed) as { [key: string]: unknown };
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {
         const rootTtl = clampSnsTtlSeconds(obj.ttl ?? obj.ttlSeconds, DEFAULT_SNS_TTL_SECONDS);
         if (undername) {
           const map = obj.undernames;
           if (!map || typeof map !== "object" || Array.isArray(map)) return null;
-          const entries = map as Record<string, unknown>;
+          const entries = map as { [key: string]: unknown };
           const key = Object.keys(entries).find((k) => k.toLowerCase() === undername.toLowerCase());
           return key ? parseJsonEntry(entries[key], rootTtl) : null;
         }
@@ -196,6 +196,63 @@ async function readRawUrlAndTxtRecords(snsName: string): Promise<string[]> {
   return values;
 }
 
+async function cachedTtlLookup<T extends { ttlSeconds: number }>(
+  key: string,
+  fresh: boolean,
+  fetcher: () => Promise<T | null>,
+): Promise<T | null> {
+  if (!fresh) {
+    const mem = snsCache.get(key);
+    if (mem !== null) {
+      if (mem === NEGATIVE_MARKER) return null;
+      try { return JSON.parse(mem) as T; } catch {}
+    }
+
+    const disk = await getDiskCache("sns", key);
+    if (disk) {
+      const v = disk.toString();
+      if (v !== NEGATIVE_MARKER) {
+        try {
+          const hit = JSON.parse(v) as T;
+          snsCache.set(key, v, clampSnsTtlSeconds(hit.ttlSeconds) * 1000);
+          return hit;
+        } catch {}
+      }
+    }
+  }
+
+  const stored = await deduped(snsInflight, key, async () => {
+    const resolved = await fetcher();
+    return resolved ? JSON.stringify(resolved) : NEGATIVE_MARKER;
+  });
+
+  if (stored === NEGATIVE_MARKER) {
+    snsCache.set(key, NEGATIVE_MARKER, getSnsNegativeTtlMs());
+    return null;
+  }
+
+  const resolved = JSON.parse(stored) as T;
+  snsCache.set(key, stored, resolved.ttlSeconds * 1000);
+  await setDiskCache("sns", key, Buffer.from(stored));
+  return resolved;
+}
+
+async function findSolSiteInRecords(
+  snsName: string,
+  undernameKey: string | null,
+  domain: string,
+  undername: string | null,
+): Promise<ResolvedSolSite | null> {
+  const values = await readRawUrlAndTxtRecords(snsName);
+  for (const v of values) {
+    const parsed = parseSnsRecordValue(v, undernameKey);
+    if (parsed?.sig) {
+      return { sig: parsed.sig, recordPath: parsed.recordPath, ttlSeconds: parsed.ttlSeconds, domain, undername };
+    }
+  }
+  return null;
+}
+
 // Resolve a .sol.site host label (including single-label undernames like
 // app_nubbies) to a manifest sig, optional path, and clamped TTL.
 export async function resolveSolSiteTarget(rawLabel: string, fresh = false): Promise<ResolvedSolSite | null> {
@@ -204,78 +261,23 @@ export async function resolveSolSiteTarget(rawLabel: string, fresh = false): Pro
   const { domain, undername } = parsedLabel;
   const cacheKey = `site:${undername ? `${undername}_` : ""}${domain}`;
 
-  if (!fresh) {
-    const mem = snsCache.get(cacheKey);
-    if (mem !== null) {
-      if (mem === NEGATIVE_MARKER) return null;
-      try { return JSON.parse(mem) as ResolvedSolSite; } catch {}
-    }
-
-    const disk = await getDiskCache("sns", cacheKey);
-    if (disk) {
-      const v = disk.toString();
-      if (v !== NEGATIVE_MARKER) {
-        try {
-          const hit = JSON.parse(v) as ResolvedSolSite;
-          snsCache.set(cacheKey, v, clampSnsTtlSeconds(hit.ttlSeconds) * 1000);
-          return hit;
-        } catch {}
-      }
-    }
-  }
-
-  const stored = await deduped(snsInflight, cacheKey, async () => {
-    let found: ResolvedSolSite | null = null;
+  return cachedTtlLookup(cacheKey, fresh, async () => {
     try {
       if (undername) {
         // 1) Try Bonfida SNS subdomain <undername>.<domain>
         try {
-          const subValues = await readRawUrlAndTxtRecords(`${undername}.${domain}`);
-          for (const v of subValues) {
-            const parsed = parseSnsRecordValue(v, null);
-            if (parsed?.sig) {
-              found = { sig: parsed.sig, recordPath: parsed.recordPath, ttlSeconds: parsed.ttlSeconds, domain, undername };
-              break;
-            }
-          }
+          const sub = await findSolSiteInRecords(`${undername}.${domain}`, null, domain, undername);
+          if (sub) return sub;
         } catch {}
-
         // 2) Fallback: ArNS-style undernames JSON map on parent <domain>
-        if (!found) {
-          const parentValues = await readRawUrlAndTxtRecords(domain);
-          for (const v of parentValues) {
-            const parsed = parseSnsRecordValue(v, undername);
-            if (parsed?.sig) {
-              found = { sig: parsed.sig, recordPath: parsed.recordPath, ttlSeconds: parsed.ttlSeconds, domain, undername };
-              break;
-            }
-          }
-        }
-      } else {
-        const values = await readRawUrlAndTxtRecords(domain);
-        for (const v of values) {
-          const parsed = parseSnsRecordValue(v, null);
-          if (parsed?.sig) {
-            found = { sig: parsed.sig, recordPath: parsed.recordPath, ttlSeconds: parsed.ttlSeconds, domain, undername: null };
-            break;
-          }
-        }
+        return await findSolSiteInRecords(domain, undername, domain, undername);
       }
+      return await findSolSiteInRecords(domain, null, domain, null);
     } catch {
       // Domain does not exist or RPC failed; cache miss in memory briefly.
+      return null;
     }
-    return found ? JSON.stringify(found) : NEGATIVE_MARKER;
   });
-
-  if (stored === NEGATIVE_MARKER) {
-    snsCache.set(cacheKey, NEGATIVE_MARKER, getSnsNegativeTtlMs());
-    return null;
-  }
-
-  const resolved = JSON.parse(stored) as ResolvedSolSite;
-  snsCache.set(cacheKey, stored, resolved.ttlSeconds * 1000);
-  await setDiskCache("sns", cacheKey, Buffer.from(stored));
-  return resolved;
 }
 
 export async function resolveDomainToSig(domain: string): Promise<string | null> {
@@ -291,7 +293,6 @@ async function cachedDomainLookup(
   domain: string,
   fresh: boolean,
   fetcher: () => Promise<string | null>,
-  ttlMs: number = DAY_MS,
 ): Promise<string | null> {
   const key = `${kind}:${domain.toLowerCase()}`;
 
@@ -305,7 +306,7 @@ async function cachedDomainLookup(
         snsCache.set(key, NEGATIVE_MARKER, getSnsNegativeTtlMs());
         return null;
       }
-      snsCache.set(key, v, ttlMs);
+      snsCache.set(key, v, DAY_MS);
       return v;
     }
   }
@@ -316,7 +317,7 @@ async function cachedDomainLookup(
     snsCache.set(key, NEGATIVE_MARKER, getSnsNegativeTtlMs());
     return null;
   }
-  snsCache.set(key, stored, ttlMs);
+  snsCache.set(key, stored, DAY_MS);
   await setDiskCache("sns", key, Buffer.from(stored));
   return stored;
 }
@@ -399,113 +400,41 @@ async function readTxtRecord(domain: string): Promise<string | null> {
   }
 }
 
+async function readPointerForName(
+  snsName: string,
+  domain: string,
+  undername: string | null,
+): Promise<ResolvedSnsPointer | null> {
+  const sol = await readSolRecord(snsName);
+  if (sol) {
+    return { pointer: sol, ttlSeconds: DEFAULT_SNS_TTL_SECONDS, domain, undername };
+  }
+  const txt = await readTxtRecord(snsName);
+  if (txt) {
+    const parsed = parseSnsRecordValue(txt, null);
+    if (parsed) {
+      return { pointer: parsed.pointer, ttlSeconds: parsed.ttlSeconds, domain, undername };
+    }
+  }
+  return null;
+}
+
 export async function resolveDomainPointerMeta(rawLabel: string, fresh = false): Promise<ResolvedSnsPointer | null> {
   const parsedLabel = parseSolSiteLabel(rawLabel);
   if (!parsedLabel) return null;
   const { domain, undername } = parsedLabel;
   const key = `pointer-meta:${undername ? `${undername}_` : ""}${domain}`;
 
-  if (!fresh) {
-    const mem = snsCache.get(key);
-    if (mem !== null) {
-      if (mem === NEGATIVE_MARKER) return null;
-      try { return JSON.parse(mem) as ResolvedSnsPointer; } catch {}
-    }
-    const disk = await getDiskCache("sns", key);
-    if (disk) {
-      const v = disk.toString();
-      if (v !== NEGATIVE_MARKER) {
-        try {
-          const hit = JSON.parse(v) as ResolvedSnsPointer;
-          snsCache.set(key, v, clampSnsTtlSeconds(hit.ttlSeconds) * 1000);
-          return hit;
-        } catch {}
-      }
-    }
-  }
-
-  const stored = await deduped(snsInflight, key, async () => {
+  return cachedTtlLookup(key, fresh, async () => {
     if (undername) {
       // 1) Try SNS subdomain <undername>.<domain> SOL or TXT record.
-      const subName = `${undername}.${domain}`;
-      const subSol = await readSolRecord(subName);
-      if (subSol) {
-        const res: ResolvedSnsPointer = {
-          pointer: subSol,
-          ttlSeconds: DEFAULT_SNS_TTL_SECONDS,
-          domain,
-          undername,
-        };
-        return JSON.stringify(res);
-      }
-      const subTxt = await readTxtRecord(subName);
-      if (subTxt) {
-        const parsed = parseSnsRecordValue(subTxt, null);
-        if (parsed) {
-          const res: ResolvedSnsPointer = {
-            pointer: parsed.pointer,
-            ttlSeconds: parsed.ttlSeconds,
-            domain,
-            undername,
-          };
-          return JSON.stringify(res);
-        }
-      }
+      const sub = await readPointerForName(`${undername}.${domain}`, domain, undername);
+      if (sub) return sub;
       // 2) Try parent domain TXT record ArNS-style undernames JSON map.
       const parentTxt = await readTxtRecord(domain);
-      if (parentTxt) {
-        const parsed = parseSnsRecordValue(parentTxt, undername);
-        if (parsed) {
-          const res: ResolvedSnsPointer = {
-            pointer: parsed.pointer,
-            ttlSeconds: parsed.ttlSeconds,
-            domain,
-            undername,
-          };
-          return JSON.stringify(res);
-        }
-      }
-      return NEGATIVE_MARKER;
+      const parsed = parentTxt ? parseSnsRecordValue(parentTxt, undername) : null;
+      return parsed ? { pointer: parsed.pointer, ttlSeconds: parsed.ttlSeconds, domain, undername } : null;
     }
-
-    const sol = await readSolRecord(domain);
-    if (sol) {
-      const res: ResolvedSnsPointer = {
-        pointer: sol,
-        ttlSeconds: DEFAULT_SNS_TTL_SECONDS,
-        domain,
-        undername: null,
-      };
-      return JSON.stringify(res);
-    }
-    const txt = await readTxtRecord(domain);
-    if (txt) {
-      const parsed = parseSnsRecordValue(txt, null);
-      if (parsed) {
-        const res: ResolvedSnsPointer = {
-          pointer: parsed.pointer,
-          ttlSeconds: parsed.ttlSeconds,
-          domain,
-          undername: null,
-        };
-        return JSON.stringify(res);
-      }
-    }
-    return NEGATIVE_MARKER;
+    return readPointerForName(domain, domain, null);
   });
-
-  if (stored === NEGATIVE_MARKER) {
-    snsCache.set(key, NEGATIVE_MARKER, getSnsNegativeTtlMs());
-    return null;
-  }
-
-  const resolved = JSON.parse(stored) as ResolvedSnsPointer;
-  snsCache.set(key, stored, resolved.ttlSeconds * 1000);
-  await setDiskCache("sns", key, Buffer.from(stored));
-  return resolved;
-}
-
-export async function resolveDomainPointer(domain: string, fresh = false): Promise<string | null> {
-  const resolved = await resolveDomainPointerMeta(domain, fresh);
-  return resolved?.pointer ?? null;
 }

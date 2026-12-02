@@ -16,15 +16,10 @@ function enqueueRead<T>(fn: () => Promise<T>): Promise<T> {
   return result;
 }
 
-export interface ManifestFileMeta {
+interface ManifestFileMeta {
   contentType?: string;
   sha256?: string;
   slot?: number;
-}
-
-export interface ManifestFallback {
-  id: string;
-  status?: number;
 }
 
 // Normalized internal manifest format (v1 + v0.2.0 backwards-compatible).
@@ -32,7 +27,7 @@ export interface Manifest {
   version?: string;
   indexPath: string;
   files: Record<string, string>; // path -> txId
-  fallback?: ManifestFallback;
+  fallback?: { id: string; status?: number };
   fileMeta?: Record<string, ManifestFileMeta>;
 }
 
@@ -78,7 +73,7 @@ export function parseManifest(raw: Record<string, unknown>): Manifest {
   let indexPath = "index.html";
   const version = typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : undefined;
 
-  let fallback: ManifestFallback | undefined;
+  let fallback: Manifest["fallback"];
   if (raw.fallback && typeof raw.fallback === "object" && !Array.isArray(raw.fallback)) {
     const fb = raw.fallback as { id?: unknown; status?: unknown };
     if (typeof fb.id === "string" && fb.id.trim()) {

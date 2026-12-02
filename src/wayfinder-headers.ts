@@ -17,12 +17,11 @@ export function buildWayfinderHeaders(opts: {
   resolvedId: string;
   slot?: number | null;
   resolvedTtlSeconds?: number | null;
-  verified?: boolean;
 }): Record<string, string> {
   const headers: Record<string, string> = {
     "X-IQ-Digest": `sha256=${sha256Hex(opts.body)}`,
     "X-IQ-Resolved-Id": opts.resolvedId,
-    "X-IQ-Verified": opts.verified === false ? "false" : "true",
+    "X-IQ-Verified": "true",
   };
   if (typeof opts.slot === "number" && Number.isSafeInteger(opts.slot) && opts.slot >= 0) {
     headers["X-IQ-Slot"] = String(opts.slot);
