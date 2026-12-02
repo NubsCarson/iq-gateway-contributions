@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
 import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { parseSlotHint } from "../utils";
 
 export const metaRouter = new Hono();
 
@@ -18,6 +19,7 @@ metaRouter.get("/:sig", async (c) => {
   if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
 
   const fresh = c.req.query("fresh") === "1";
+  const slotHint = parseSlotHint(c.req.query("slot"));
   const cacheKey = `meta:${sig}`;
   let raw: RawMeta | null = null;
 
@@ -42,7 +44,7 @@ metaRouter.get("/:sig", async (c) => {
   // Fetch from chain
   if (!raw) {
     try {
-      const { metadata } = await readAsset(sig);
+      const { metadata } = await readAsset(sig, slotHint !== undefined ? { slotHint } : undefined);
       if (!metadata) return c.json({ error: "not found" }, 404);
       raw = JSON.parse(metadata);
       const rawStr = JSON.stringify(raw);

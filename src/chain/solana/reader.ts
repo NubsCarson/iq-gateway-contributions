@@ -1,6 +1,6 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
-import iqlabs from "@iqlabs-official/solana-sdk";
+import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
 import {
@@ -10,7 +10,18 @@ import {
   heliusGetSignatures,
   heliusBatchGetTransactions,
 } from "./helius";
+import {
+  getBlockzillaGetBlockClient,
+  type DecodedWireTransaction,
+} from "./blockzilla-getblock";
+import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import {
+  getSigSlot,
+  recordSigSlot,
+  recordIndexedItem,
+  extractCodeInRefKeys,
+} from "../../cache";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -24,10 +35,10 @@ if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRp
 }
 
 if (isHeliusEnabled()) {
-  console.log("[reader] Helius RPC enabled — using batch transactions + enhanced endpoints");
+  console.log("[reader] Helius RPC enabled (batch transactions + enhanced endpoints)");
 }
 
-// ─── RPC metrics ─────────────────────────────────────────────────────────────
+// --- RPC metrics ---
 
 const metrics = {
   totalCalls: 0,
@@ -38,10 +49,12 @@ const metrics = {
 };
 
 export function getRpcMetrics() {
+  const blockzilla = getBlockzillaGetBlockClient()?.getMetrics() ?? null;
   return {
     ...metrics,
     heliusEnabled: isHeliusEnabled(),
     queue: getQueueStats(),
+    ...(blockzilla ? { blockzilla } : {}),
   };
 }
 
@@ -94,7 +107,7 @@ async function withRetry<T>(
   });
 }
 
-// ─── Public API ──────────────────────────────────────────────────────────────
+// --- Public API ---
 
 export function generateETag(content: string | Buffer): string {
   return `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
@@ -138,7 +151,206 @@ export function detectImageType(buf: Buffer): string | null {
   return null;
 }
 
-export async function readAsset(txSig: string) {
+const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
+const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
+const CODE_IN_NAMES = new Set([
+  "user_inventory_code_in", "user_inventory_code_in_for_free",
+  "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
+]);
+
+function splitInlineMetadata(rawMetadata: string): { metadata: string; inlineData: string | null } {
+  let inlineData: string | null = null;
+  let cleanedMetadata = rawMetadata;
+  try {
+    const parsed = JSON.parse(rawMetadata);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, "data")) {
+      const val = parsed.data;
+      delete parsed.data;
+      cleanedMetadata = JSON.stringify(parsed);
+      if (typeof val === "string") inlineData = val;
+      else if (val !== undefined && val !== null) inlineData = JSON.stringify(val);
+    }
+  } catch {}
+  return { metadata: cleanedMetadata, inlineData };
+}
+
+/** Decode an IQ code_in instruction from a decoded wire transaction (Blockzilla block-lite). */
+export function decodeCodeInFromWireTx(decodedTx: DecodedWireTransaction): {
+  instructionName: string;
+  onChainPath: string;
+  metadata: string;
+  data: string | null;
+  signer?: string;
+  tablePda?: string;
+  refKeys: string[];
+} | null {
+  const signer = decodedTx.accountKeys[0];
+  for (const ix of decodedTx.instructions) {
+    if (decodedTx.accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
+    const decoded = instructionCoder.decode(Buffer.from(ix.data));
+    if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
+
+    const d = decoded.data as { on_chain_path?: string; metadata?: string };
+    const onChainPath = d.on_chain_path ?? "";
+    const rawMetadata = d.metadata ?? "";
+    const { tablePda, refKeys } = extractCodeInRefKeys(decoded.name, decodedTx.accountKeys, ix.accountKeyIndexes);
+
+    if (onChainPath.length > 0) {
+      return {
+        instructionName: decoded.name,
+        onChainPath,
+        metadata: rawMetadata,
+        data: null,
+        signer,
+        tablePda,
+        refKeys,
+      };
+    }
+
+    const { metadata, inlineData } = splitInlineMetadata(rawMetadata);
+    return {
+      instructionName: decoded.name,
+      onChainPath,
+      metadata,
+      data: inlineData,
+      signer,
+      tablePda,
+      refKeys,
+    };
+  }
+  return null;
+}
+
+function toBase58Key(k: any): string {
+  if (typeof k === "string") return k;
+  if (k && typeof k.toBase58 === "function") return k.toBase58();
+  if (k?.pubkey) return toBase58Key(k.pubkey);
+  return String(k ?? "");
+}
+
+function collectAccountKeys(tx: any): string[] {
+  const msg = tx?.transaction?.message;
+  if (!msg) return [];
+  if (typeof msg.getAccountKeys === "function") {
+    try {
+      const ak = msg.getAccountKeys(tx.meta?.loadedAddresses ? { accountKeysFromLookups: tx.meta.loadedAddresses } : undefined);
+      const out: string[] = [];
+      for (let i = 0; i < ak.length; i++) {
+        const k = ak.get(i);
+        if (k) out.push(k.toBase58());
+      }
+      if (out.length > 0) return out;
+    } catch {}
+  }
+  const rawKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
+  const out = rawKeys.map(toBase58Key).filter(Boolean);
+  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
+  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
+  return out;
+}
+
+function indexCodeInFromRpcTx(
+  sig: string,
+  tx: any,
+  signer: string | undefined,
+  fallbackMetadata: string,
+): void {
+  const slot = typeof tx?.slot === "number" && Number.isSafeInteger(tx.slot) ? tx.slot : undefined;
+  const blockTime = typeof tx?.blockTime === "number" ? tx.blockTime : null;
+  const msg = tx?.transaction?.message;
+  if (!msg) return;
+
+  const accountKeys = collectAccountKeys(tx);
+
+  const ixs: Array<{ programIdIndex: number; accountKeyIndexes?: number[]; accounts?: number[]; data: Uint8Array | string }> =
+    msg.compiledInstructions ?? msg.instructions ?? [];
+  const txVersion = tx.version === 1 ? "1" : tx.version === 0 ? "0" : "legacy";
+
+  for (const ix of ixs) {
+    if (accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
+    let decoded: { name: string; data: Record<string, any> } | null = null;
+    try {
+      const buf = typeof ix.data === "string" ? Buffer.from(bs58.decode(ix.data)) : Buffer.from(ix.data);
+      decoded = instructionCoder.decode(buf);
+    } catch { continue; }
+    if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
+
+    const ixAccounts = Array.isArray(ix.accountKeyIndexes)
+      ? ix.accountKeyIndexes
+      : Array.isArray(ix.accounts)
+        ? ix.accounts
+        : [];
+    const { tablePda, refKeys } = extractCodeInRefKeys(decoded.name, accountKeys, ixAccounts);
+    const onChainPath = (decoded.data as { on_chain_path?: string }).on_chain_path ?? "";
+    const metadata = (decoded.data as { metadata?: string }).metadata ?? fallbackMetadata;
+    const storageKind = !onChainPath ? "inline" : onChainPath.length >= 80 ? "linked_list" : "session";
+
+    if (slot !== undefined) {
+      recordSigSlot({
+        sig,
+        slot,
+        blockTime,
+        txVersion,
+        instructionName: decoded.name,
+        signer: signer ?? accountKeys[0] ?? null,
+        storageKind,
+      }).catch(() => {});
+    }
+    recordIndexedItem({
+      sig,
+      slot,
+      blockTime,
+      writer: signer ?? accountKeys[0] ?? null,
+      tablePda: tablePda ?? null,
+      instruction: decoded.name,
+      metadata,
+      refKeys,
+    }).catch(() => {});
+    return;
+  }
+}
+
+export async function readAsset(txSig: string, opts?: { slotHint?: number | null }) {
+  const bzClient = getBlockzillaGetBlockClient();
+  if (bzClient) {
+    const slot = opts?.slotHint ?? (await getSigSlot(txSig).catch(() => null));
+    if (slot !== null && slot !== undefined) {
+      const hit = await bzClient.fetchTransaction(txSig, slot);
+      if (hit) {
+        const decoded = decodeCodeInFromWireTx(hit.tx);
+        if (decoded && decoded.onChainPath.length === 0) {
+          recordSigSlot({
+            sig: txSig,
+            slot: hit.slot,
+            blockTime: hit.blockTime,
+            txVersion: hit.tx.txVersion,
+            instructionName: decoded.instructionName,
+            signer: decoded.signer ?? null,
+            storageKind: "inline",
+          }).catch(() => {});
+          recordIndexedItem({
+            sig: txSig,
+            slot: hit.slot,
+            blockTime: hit.blockTime,
+            writer: decoded.signer ?? null,
+            tablePda: decoded.tablePda ?? null,
+            instruction: decoded.instructionName,
+            metadata: decoded.metadata,
+            refKeys: decoded.refKeys,
+          }).catch(() => {});
+          return {
+            data: decoded.data,
+            metadata: decoded.metadata,
+            signer: decoded.signer,
+            blockTime: hit.blockTime,
+            slot: hit.slot,
+          };
+        }
+      }
+      bzClient.recordRpcFallback();
+    }
+  }
+
   const tx = await withRetry(() =>
     solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
@@ -149,6 +361,7 @@ export async function readAsset(txSig: string) {
       maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
     });
   const signer = tx.transaction.message.getAccountKeys().get(0)?.toBase58();
+  indexCodeInFromRpcTx(txSig, tx, signer, result.metadata);
 
   return {
     ...result,
@@ -260,6 +473,7 @@ export async function readSingleRow(
       ]);
       const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
       const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
+      if (tx) indexCodeInFromRpcTx(sig, tx, signer, codeIn.metadata);
       return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
     } catch (err) {
       if (err instanceof Error && err.message.includes("instruction not found")) {
@@ -269,17 +483,6 @@ export async function readSingleRow(
     }
   });
 }
-
-// Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
-
-const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
-import { contract } from "@iqlabs-official/solana-sdk";
-import { recordSignerSig } from "./signer-index";
-const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
-const CODE_IN_NAMES = new Set([
-  "user_inventory_code_in", "user_inventory_code_in_for_free",
-  "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
-]);
 
 // Returns the decoded row when the fast path can handle it, otherwise returns
 // the onChainPath we observed so the SDK fallback can stamp it on the result.
@@ -292,7 +495,7 @@ function decodeRawTxRow(
   if (!raw?.transaction?.message) return { row: null };
   const { signer, blockTime, accountKeys } = meta;
   const msg = raw.transaction.message;
-  const ixs: Array<{ programIdIndex: number; data: string }> =
+  const ixs: Array<{ programIdIndex: number; accounts?: number[]; accountKeyIndexes?: number[]; data: string }> =
     msg.instructions ?? msg.compiledInstructions ?? [];
 
   for (const ix of ixs) {
@@ -303,8 +506,9 @@ function decodeRawTxRow(
     const d = decoded.data as { on_chain_path?: string; metadata?: string };
     const onChainPath = d.on_chain_path ?? "";
     const metadata = d.metadata ?? "";
+    indexCodeInFromRpcTx(sig, raw, signer, metadata);
 
-    // Session/linked-list posts need full SDK decode — but we've already
+    // Session/linked-list posts need full SDK decode - but we've already
     // observed onChainPath, so pass it back so the fallback can include it.
     if (onChainPath.length > 0) return { row: null, onChainPath };
 

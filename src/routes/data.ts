@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { parseSlotHint } from "../utils";
 
 export const dataRouter = new Hono();
 
@@ -12,6 +13,7 @@ dataRouter.get("/:sig", async (c) => {
   if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
 
   const fresh = c.req.query("fresh") === "1";
+  const slotHint = parseSlotHint(c.req.query("slot"));
   const cacheKey = `data:${sig}`;
 
   // `?fresh=1` skips both caches and recomputes, overwriting the stored entry.
@@ -36,7 +38,7 @@ dataRouter.get("/:sig", async (c) => {
   // L3: Fetch from chain (deduplicated)
   try {
     const result = await deduped(inflight, cacheKey, async () => {
-      const { data, metadata, signer, blockTime, slot } = await readAsset(sig);
+      const { data, metadata, signer, blockTime, slot } = await readAsset(sig, slotHint !== undefined ? { slotHint } : undefined);
       return JSON.stringify({ data, metadata, signature: sig, signer, blockTime, slot });
     });
 

@@ -189,10 +189,12 @@ if (MODE === "evm") {
   // Shared / chain-agnostic routes on the top app (matched before the catch-all).
   const { cacheRouter } = await import("./routes/cache-snapshot");
   const { searchRouter } = await import("./routes/search");
+  const { queryRouter } = await import("./routes/query");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
   const { openapiSpec } = await import("./openapi");
   app.route("/cache", cacheRouter);
   app.route("/search", searchRouter);
+  app.route("/v1", queryRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -332,8 +334,10 @@ async function bootSolana(target: Hono<any>): Promise<void> {
     const { openapiSpec } = await import("./openapi");
     const { homeHandler } = await import("./routes/home");
     const { searchRouter } = await import("./routes/search");
+    const { queryRouter } = await import("./routes/query");
     target.route("/cache", r.cacheRouter);
     target.route("/search", searchRouter);
+    target.route("/v1", queryRouter);
     if (r.isAdminEnabled()) {
       target.route("/admin", r.adminRouter);
       console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");

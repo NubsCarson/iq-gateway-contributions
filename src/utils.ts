@@ -38,3 +38,11 @@ export function isTxHash(s: string): boolean {
 export function isEvmAddress(s: string): boolean {
   return typeof s === "string" && isAddress(s);
 }
+
+export function parseSlotHint(raw: string | undefined | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}

@@ -1,13 +1,20 @@
 // Backfill historical IQ Labs transactions using Helius gTFA.
 // Single pass: scan program txs, decode everything, cache full content.
-// After backfill, all historical data is served from disk — zero RPC needed.
+// After backfill, all historical data is served from disk - zero RPC needed.
 
 import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, enqueueRpc } from "./chain/solana";
-import { getDiskCache, setDiskCache } from "./cache";
+import { getDiskCache, setDiskCache, recordSigSlot, recordIndexedItem, extractCodeInRefKeys } from "./cache";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 const PROGRAM_ID = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
+const CODE_IN_INSTRUCTIONS = new Set([
+  "user_inventory_code_in",
+  "db_code_in",
+  "db_instruction_code_in",
+  "wallet_connection_code_in",
+  "user_inventory_code_in_for_free",
+]);
 const BACKFILL_FROM_SLOT = process.env.BACKFILL_FROM_SLOT;
 const CHECKPOINT_PATH = join(process.env.CACHE_DIR || "./cache", "backfill-checkpoint.json");
 
@@ -29,6 +36,95 @@ function decodeIqInstruction(ixData: string): { name: string; data: Record<strin
   } catch {
     return null;
   }
+}
+
+function normalizeBackfillKey(key: unknown): string {
+  if (typeof key === "string") return key;
+  if (key && typeof key === "object" && "pubkey" in key && typeof (key as { pubkey: unknown }).pubkey === "string") {
+    return (key as { pubkey: string }).pubkey;
+  }
+  return "";
+}
+
+function toHexOpt(val: unknown): string | undefined {
+  if (!val) return undefined;
+  if (typeof val === "string") return val;
+  if (val instanceof Uint8Array || Buffer.isBuffer(val)) return Buffer.from(val).toString("hex");
+  if (Array.isArray(val)) return Buffer.from(val).toString("hex");
+  return undefined;
+}
+
+/**
+ * Extract code_in instruction metadata, target table/connection PDA (including
+ * wallet_connection_code_in SolChat DM metadata), and extra zero-rent ref_index keys.
+ */
+export function extractBackfillCodeInIndex(
+  tx: any,
+  decodeIx: (ixData: string) => { name: string; data: Record<string, any> } | null = decodeIqInstruction,
+): {
+  instructionName: string;
+  onChainPath: string;
+  metadata: string;
+  inlineData: string | null;
+  signer?: string;
+  tablePda?: string;
+  dbRootIdHex?: string;
+  connectionSeedHex?: string;
+  refKeys: string[];
+  txVersion: string;
+} | null {
+  const msg = tx?.transaction?.message;
+  const rawStatic = msg?.accountKeys ?? msg?.staticAccountKeys ?? [];
+  const staticKeys: string[] = Array.isArray(rawStatic) ? rawStatic.map(normalizeBackfillKey) : [];
+  const loadedW: string[] = Array.isArray(tx?.meta?.loadedAddresses?.writable)
+    ? tx.meta.loadedAddresses.writable.map(normalizeBackfillKey) : [];
+  const loadedR: string[] = Array.isArray(tx?.meta?.loadedAddresses?.readonly)
+    ? tx.meta.loadedAddresses.readonly.map(normalizeBackfillKey) : [];
+  const allKeys = loadedW.length > 0 || loadedR.length > 0 ? [...staticKeys, ...loadedW, ...loadedR] : staticKeys;
+  const ixs: Array<{ programIdIndex: number; accounts?: number[]; accountKeyIndexes?: number[]; data: string }> =
+    msg?.instructions ?? msg?.compiledInstructions ?? [];
+  const signer = staticKeys[0] || undefined;
+  const txVersion = tx?.version === 1 ? "1" : tx?.version === 0 ? "0" : "legacy";
+
+  for (const ix of ixs) {
+    if (allKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
+    const decoded = decodeIx(ix.data);
+    if (!decoded || !CODE_IN_INSTRUCTIONS.has(decoded.name)) continue;
+
+    const onChainPath = decoded.data.on_chain_path ?? "";
+    const metadata = decoded.data.metadata ?? "";
+    let inlineData: string | null = null;
+    if (!onChainPath) {
+      try {
+        const parsed = JSON.parse(metadata);
+        if (parsed && typeof parsed === "object" && parsed.data !== undefined && parsed.data !== null) {
+          inlineData = typeof parsed.data === "string" ? parsed.data : JSON.stringify(parsed.data);
+        }
+      } catch {}
+    }
+
+    const ixAccounts = Array.isArray(ix.accountKeyIndexes)
+      ? ix.accountKeyIndexes
+      : Array.isArray(ix.accounts)
+        ? ix.accounts
+        : [];
+    const { tablePda, refKeys } = extractCodeInRefKeys(decoded.name, allKeys, ixAccounts);
+
+    return {
+      instructionName: decoded.name,
+      onChainPath,
+      metadata,
+      inlineData,
+      signer,
+      tablePda,
+      dbRootIdHex: toHexOpt(decoded.data.db_root_id),
+      connectionSeedHex: toHexOpt(decoded.data.connection_seed),
+      refKeys,
+      txVersion,
+    };
+  }
+
+  return null;
 }
 
 export async function startBackfill() {
@@ -120,32 +216,12 @@ async function backfill(fromSlot: number) {
         continue;
       }
 
-      // Decode IQ Labs instructions
-      const keys: string[] = tx.transaction?.message?.accountKeys ?? [];
-      const ixs = tx.transaction?.message?.instructions ?? [];
-      let onChainPath = "";
-      let metadata = "";
-      let inlineData: string | null = null;
-
-      for (const ix of ixs) {
-        if (keys[ix.programIdIndex] !== PROGRAM_ID) continue;
-        const decoded = decodeIqInstruction(ix.data);
-        if (!decoded) continue;
-
-        if (decoded.name === "user_inventory_code_in" || decoded.name === "db_code_in" ||
-            decoded.name === "db_instruction_code_in" || decoded.name === "wallet_connection_code_in" ||
-            decoded.name === "user_inventory_code_in_for_free") {
-          onChainPath = decoded.data.on_chain_path ?? "";
-          metadata = decoded.data.metadata ?? "";
-
-          if (!onChainPath) {
-            try {
-              const parsed = JSON.parse(metadata);
-              inlineData = parsed.data ?? null;
-            } catch {}
-          }
-        }
-      }
+      // Decode IQ Labs code_in instructions (including wallet_connection_code_in SolChat DMs
+      // and extra zero-rent ref_index keys on user_inventory_code_in).
+      const extracted = extractBackfillCodeInIndex(tx);
+      if (!extracted) continue;
+      const { instructionName, onChainPath, metadata, signer, tablePda, dbRootIdHex, connectionSeedHex, refKeys, txVersion } = extracted;
+      let { inlineData } = extracted;
 
       // For session files: read all chunks via gTFA on the session PDA
       if (onChainPath && onChainPath.length < 80) {
@@ -178,11 +254,42 @@ async function backfill(fromSlot: number) {
       // For linked-list files: skip full read (would need sequential walk, not worth blocking backfill)
       // They'll be read on-demand and cached then
 
+      const storageKind = !onChainPath ? "inline" : onChainPath.length >= 80 ? "linked_list" : "session";
       await setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
         data: inlineData,
         metadata,
         signature: sig,
+        ...(signer ? { signer } : {}),
+        ...(tx.blockTime !== undefined ? { blockTime: tx.blockTime } : {}),
+        ...(typeof tx.slot === "number" ? { slot: tx.slot } : {}),
+        ...(tablePda ? { tablePda } : {}),
+        ...(instructionName === "wallet_connection_code_in" ? {
+          instruction: instructionName,
+          ...(dbRootIdHex ? { dbRootId: dbRootIdHex } : {}),
+          ...(connectionSeedHex ? { connectionSeed: connectionSeedHex } : {}),
+        } : {}),
       })));
+      if (typeof tx.slot === "number" && Number.isSafeInteger(tx.slot)) {
+        await recordSigSlot({
+          sig,
+          slot: tx.slot,
+          blockTime: tx.blockTime ?? null,
+          txVersion,
+          instructionName,
+          signer: signer ?? null,
+          storageKind,
+        }).catch(() => {});
+      }
+      await recordIndexedItem({
+        sig,
+        slot: typeof tx.slot === "number" ? tx.slot : 0,
+        blockTime: tx.blockTime ?? null,
+        writer: signer ?? null,
+        tablePda: tablePda ?? null,
+        instruction: instructionName,
+        metadata,
+        refKeys,
+      }).catch(() => {});
       cached++;
       if (!firstSig) firstSig = sig;
     }

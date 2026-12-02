@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { parseSlotHint } from "../utils";
 
 export const siteRouter = new Hono();
 
@@ -19,18 +20,23 @@ function enqueueRead<T>(fn: () => Promise<T>): Promise<T> {
 export interface Manifest {
   indexPath: string;
   files: Record<string, string>; // path -> txId
+  fileSlots?: Record<string, number>; // optional non-consensus slot hints per path
 }
 
-// Gateway format: { index: { path }, paths: { file: { id } } }
-// Iqoogle format: { "file": { txId, hash } }
+// Gateway format: { index: { path }, paths: { file: { id, slot? } } }
+// Iqoogle format: { "file": { txId, hash, slot? } }
 export function parseManifest(raw: Record<string, unknown>): Manifest {
   const files: Record<string, string> = {};
+  const fileSlots: Record<string, number> = {};
   let indexPath = "index.html";
 
   if (raw.paths && typeof raw.paths === "object") {
-    const paths = raw.paths as Record<string, { id: string }>;
+    const paths = raw.paths as Record<string, { id?: string; slot?: unknown }>;
     for (const [p, entry] of Object.entries(paths)) {
       if (entry?.id) files[p] = entry.id;
+      if (typeof entry?.slot === "number" && Number.isSafeInteger(entry.slot) && entry.slot >= 0) {
+        fileSlots[p] = entry.slot;
+      }
     }
     if (raw.index && typeof raw.index === "object" && (raw.index as { path?: string }).path) {
       indexPath = (raw.index as { path: string }).path;
@@ -38,12 +44,20 @@ export function parseManifest(raw: Record<string, unknown>): Manifest {
   } else {
     for (const [p, entry] of Object.entries(raw)) {
       if (entry && typeof entry === "object" && (entry as { txId?: string }).txId) {
-        files[p] = (entry as { txId: string }).txId;
+        const obj = entry as { txId: string; slot?: unknown };
+        files[p] = obj.txId;
+        if (typeof obj.slot === "number" && Number.isSafeInteger(obj.slot) && obj.slot >= 0) {
+          fileSlots[p] = obj.slot;
+        }
       }
     }
   }
 
-  return { indexPath, files };
+  return {
+    indexPath,
+    files,
+    ...(Object.keys(fileSlots).length > 0 ? { fileSlots } : {}),
+  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -128,7 +142,7 @@ async function fetchManifest(sig: string): Promise<Manifest> {
   return manifest;
 }
 
-async function fetchFile(sig: string): Promise<Buffer> {
+async function fetchFile(sig: string, slotHint?: number): Promise<Buffer> {
   const key = `file:v2:${sig}`;
   const diskKey = `v2:${sig}`;
   const cached = fileCache.get(key);
@@ -157,7 +171,7 @@ async function fetchFile(sig: string): Promise<Buffer> {
     const rechecked = fileCache.get(key);
     if (rechecked) return rechecked;
 
-    const { data, metadata } = await readAsset(sig);
+    const { data, metadata } = await readAsset(sig, slotHint !== undefined ? { slotHint } : undefined);
     if (!data) throw new Error("file not found");
 
     const buf = decodeAssetData(data, metadata);
@@ -243,10 +257,11 @@ export async function serveManifestPath(input: {
   filePath: string;
   indexPath?: string;
   spaFallback?: boolean;
+  slotHint?: number;
   ifNoneMatch?: string | null;
   range?: string | null;
 }): Promise<Response> {
-  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
+  const { manifestSig, filePath, indexPath, spaFallback, slotHint, ifNoneMatch, range } = input;
 
   let manifest: Manifest;
   try {
@@ -288,9 +303,10 @@ export async function serveManifestPath(input: {
     });
   }
 
+  const fileSlotHint = manifest.fileSlots?.[servePath] ?? slotHint;
   let buf: Buffer;
   try {
-    buf = await fetchFile(targetTxId);
+    buf = await fetchFile(targetTxId, fileSlotHint);
   } catch (e) {
     return new Response(
       `file error: ${e instanceof Error ? e.message : "unknown"}`,
@@ -345,6 +361,7 @@ siteRouter.get("/:sig{.+}", async (c) => {
     manifestSig,
     filePath,
     spaFallback: true,
+    slotHint: parseSlotHint(c.req.query("slot")),
     ifNoneMatch: c.req.header("If-None-Match") ?? null,
     range: c.req.header("Range") ?? null,
   });

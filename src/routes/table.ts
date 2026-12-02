@@ -5,7 +5,7 @@ import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
+import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped, listRefSignatures, recordIndexedItem } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
 import { isValidPublicKey } from "../utils";
@@ -260,6 +260,21 @@ function lazyIngestRows(tablePda: string, rows: Row[]): void {
   })();
 }
 
+function indexTableRowsForQuery(tablePda: string, rows: Row[]): void {
+  for (const row of rows) {
+    const sig = (row.__txSignature ?? row.signature) as string | undefined;
+    if (!sig || typeof sig !== "string") continue;
+    recordIndexedItem({
+      sig,
+      blockTime: typeof row.__blockTime === "number" ? row.__blockTime : null,
+      writer: typeof row.__signer === "string" ? row.__signer : null,
+      tablePda,
+      kind: typeof row.kind === "string" ? row.kind : null,
+      metadata: typeof row.metadata === "string" ? row.metadata : JSON.stringify(row),
+    }).catch(() => {});
+  }
+}
+
 async function fetchRowsCold(
   tablePda: string,
   key: string,
@@ -289,6 +304,7 @@ async function fetchRowsCold(
   // index yet. Stamp them now so future searches find them without us
   // having to walk every row at boot.
   lazyIngestRows(tablePda, rows);
+  indexTableRowsForQuery(tablePda, rows);
 
   return entry;
 }
@@ -375,6 +391,7 @@ async function backgroundRefresh(
   entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
   rowsCache.set(key, entry, ttl);
   setDiskCache("rows", key, entry.json).catch(() => {});
+  indexTableRowsForQuery(tablePda, newRows);
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
@@ -773,6 +790,11 @@ tableRouter.get("/:tablePda/index", async (c) => {
     const json = await deduped(inflight, key, fetchIndex);
     return c.json({ ...JSON.parse(json), cached: false });
   } catch (e) {
+    // Fall back to local SQLite ref_index (e.g. Forever Magnet zero-rent catalog keys) if RPC fails.
+    const localRefSigs = await listRefSignatures(tablePda, INDEX_MAX_SIGS).catch(() => []);
+    if (localRefSigs.length > 0) {
+      return c.json({ tablePda, signatures: localRefSigs, total: localRefSigs.length, cached: true, source: "ref_index" });
+    }
     const message = e instanceof Error ? e.message : "unknown error";
     if (message.includes("not found") || message.includes("Invalid public key")) {
       return c.json({ error: "table not found", tablePda }, 404);
@@ -992,6 +1014,7 @@ tableRouter.post("/:tablePda/notify", async (c) => {
   }
 
   publishToSubscribers(tablePda, row);
+  indexTableRowsForQuery(tablePda, [row]);
 
   // Fire-and-forget search index update. We have the row's tablePda but not
   // its dbroot label cheaply — leave that blank and let the periodic backfill

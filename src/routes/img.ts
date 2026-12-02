@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
 import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { parseSlotHint } from "../utils";
 
 export const imgRouter = new Hono();
 
@@ -10,6 +11,7 @@ imgRouter.get("/:sig", async (c) => {
   if (sig.endsWith(".jpg")) sig = sig.slice(0, -4);
   if (!sig || sig.length < 80) return c.text("invalid signature", 400);
 
+  const slotHint = parseSlotHint(c.req.query("slot"));
   const cacheKey = `img:${sig}`;
 
   // Check caches
@@ -24,7 +26,7 @@ imgRouter.get("/:sig", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
+      const { data } = await readAsset(sig, slotHint !== undefined ? { slotHint } : undefined);
       if (!data) return c.text("not found", 404);
 
       buf = decodeAssetData(data);

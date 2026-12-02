@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { parseSlotHint } from "../utils";
 
 export const tokenMetaRouter = new Hono();
 
@@ -23,6 +24,7 @@ tokenMetaRouter.get("/:sig", async (c) => {
   if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
 
   const fresh = c.req.query("fresh") === "1";
+  const slotHint = parseSlotHint(c.req.query("slot"));
   const cacheKey = `token-meta:${sig}`;
   let body: string | null = null;
 
@@ -42,7 +44,7 @@ tokenMetaRouter.get("/:sig", async (c) => {
   if (body === null) {
     try {
       body = await deduped(inflight, cacheKey, async () => {
-        const { data } = await readAsset(sig);
+        const { data } = await readAsset(sig, slotHint !== undefined ? { slotHint } : undefined);
         // A tx that exists but carries no code-in payload is a 404, not a 500.
         if (data === null || data === undefined) throw new Error("not found");
         return typeof data === "string" ? data : new TextDecoder().decode(data);
