@@ -371,4 +371,124 @@ describe("ArNS-inspired SNS hardening (undernames, TTL clamping, negative cache)
     expect(recRes.headers.get("x-iq-resolved-id")).toBe(appSig);
     expect(recRes.headers.get("x-iq-resolved-ttl")).toBe("180");
   });
+
+  test("resolves Bonfida V2 Punycode TXT undernames and negative-caches AccountDoesNotExist misses over RPC", () => {
+    const { mkdtempSync, rmSync } = require("node:fs");
+    const { tmpdir } = require("node:os");
+    const { join } = require("node:path");
+    const root = mkdtempSync(join(tmpdir(), "iq-sns-v2-"));
+    try {
+      const script = `
+        import { strict as assert } from "node:assert";
+        import { Keypair } from "@solana/web3.js";
+        import { Record, getDomainKeySync, getRecordV2Key, serializeRecordV2Content } from "@bonfida/spl-name-service";
+        import { Validation } from "@bonfida/sns-records";
+        import bs58 from "bs58";
+
+        const makeSig = (seed) => {
+          const b = new Uint8Array(64);
+          for (let i = 0; i < 64; i++) b[i] = ((seed * 37 + i * 19) & 0xff) || 1;
+          return bs58.encode(b);
+        };
+        const rootSig = makeSig(550);
+        const appSig = makeSig(551);
+        const owner = Keypair.generate().publicKey;
+        const parentKey = getDomainKeySync("nubbies").pubkey;
+        const txtKey = getRecordV2Key("nubbies", Record.TXT);
+
+        const nameData = Buffer.alloc(96);
+        owner.toBuffer().copy(nameData, 32);
+        const content = serializeRecordV2Content(
+          JSON.stringify({ id: rootSig, ttl: 600, undernames: { app: { id: appSig, ttl: 180 } } }),
+          Record.TXT,
+        );
+        const headerBuf = Buffer.alloc(8);
+        headerBuf.writeUInt16LE(Validation.Solana, 0);
+        headerBuf.writeUInt16LE(Validation.None, 2);
+        headerBuf.writeUInt32LE(content.length, 4);
+        const recData = Buffer.concat([Buffer.alloc(96), headerBuf, owner.toBuffer(), content]);
+        const accounts = new Map([
+          [parentKey.toBase58(), nameData],
+          [txtKey.toBase58(), recData],
+        ]);
+        const acctVal = (k) => {
+          const buf = accounts.get(k);
+          if (!buf) return null;
+          return { data: [buf.toString("base64"), "base64"], executable: false, lamports: 1, owner: "namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX", rentEpoch: 0 };
+        };
+
+        let rpcCount = 0;
+        const srv = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          async fetch(req) {
+            const body = await req.json();
+            const handle = (item) => {
+              rpcCount++;
+              if (item.method === "getAccountInfo") {
+                return { jsonrpc: "2.0", id: item.id, result: { context: { slot: 1 }, value: acctVal(item.params[0]) } };
+              }
+              if (item.method === "getMultipleAccounts") {
+                return { jsonrpc: "2.0", id: item.id, result: { context: { slot: 1 }, value: item.params[0].map(acctVal) } };
+              }
+              if (item.method === "getTokenLargestAccounts") {
+                return { jsonrpc: "2.0", id: item.id, result: { context: { slot: 1 }, value: [] } };
+              }
+              return { jsonrpc: "2.0", id: item.id, result: null };
+            };
+            return Response.json(Array.isArray(body) ? body.map(handle) : handle(body));
+          },
+        });
+
+        try {
+          process.env.SOLANA_RPC_ENDPOINT = srv.url.toString();
+          delete process.env.HELIUS_API_KEY;
+          delete process.env.HELIUS_API_KEYS;
+          process.env.SNS_NEGATIVE_TTL_MS = "60000";
+
+          const { resolveSolSiteTarget, resolveDomainPointerMeta } = await import("./src/chain/solana/sns");
+          const siteTarget = await resolveSolSiteTarget("app_nubbies");
+          assert.deepEqual(siteTarget, {
+            sig: appSig,
+            recordPath: "",
+            ttlSeconds: 180,
+            domain: "nubbies",
+            undername: "app",
+          });
+
+          const ptrMeta = await resolveDomainPointerMeta("app_nubbies");
+          assert.deepEqual(ptrMeta, {
+            pointer: appSig,
+            ttlSeconds: 180,
+            domain: "nubbies",
+            undername: "app",
+          });
+
+          const beforeMiss = rpcCount;
+          const miss1 = await resolveDomainPointerMeta("does-not-exist-999");
+          assert.equal(miss1, null);
+          assert.ok(rpcCount > beforeMiss);
+
+          const afterMiss1 = rpcCount;
+          const miss2 = await resolveDomainPointerMeta("does-not-exist-999");
+          assert.equal(miss2, null);
+          assert.equal(rpcCount, afterMiss1, "AccountDoesNotExist miss must be negative-cached");
+        } finally {
+          srv.stop(true);
+        }
+        process.exit(0);
+      `;
+      const res = Bun.spawnSync([process.execPath, "--eval", script], {
+        cwd: process.cwd(),
+        env: { ...process.env, CACHE_DIR: join(root, "cache") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(new TextDecoder().decode(res.stderr) || new TextDecoder().decode(res.stdout));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -7,6 +7,7 @@
 import { Connection } from "@solana/web3.js";
 import {
   Record,
+  deserializeRecordV2Content,
   getMultipleRecordsV2,
   getRecordV2,
   getNameOwner,
@@ -179,8 +180,17 @@ async function readRawUrlAndTxtRecords(snsName: string): Promise<string[]> {
     const data = r?.retrievedRecord?.data;
     const cl = r?.retrievedRecord?.header?.contentLength;
     if (!data || typeof cl !== "number" || cl <= 0 || cl > data.length) continue;
-    const buf = Buffer.from(data);
-    const value = buf.slice(buf.length - cl).toString("utf-8").trim();
+    const slice = Buffer.from(data).slice(data.length - cl);
+    let value = "";
+    if (r?.record === Record.TXT) {
+      try {
+        value = deserializeRecordV2Content(slice, Record.TXT).trim();
+      } catch {
+        value = slice.toString("utf-8").trim();
+      }
+    } else {
+      value = slice.toString("utf-8").trim();
+    }
     if (value) values.push(value);
   }
   return values;
@@ -311,8 +321,17 @@ async function cachedDomainLookup(
   return stored;
 }
 
+const SNS_MISSING_ERROR_TYPES = new Set([
+  "AccountDoesNotExist",
+  "DomainDoesNotExist",
+  "NoAccountData",
+  "NoRecordData",
+]);
+
 function nullIfMissingElseThrow(e: unknown): null {
-  if (e instanceof Error && /not found/i.test(e.message)) return null;
+  const errType = typeof e === "object" && e !== null && "type" in e ? String((e as { type?: unknown }).type ?? "") : "";
+  if (SNS_MISSING_ERROR_TYPES.has(errType)) return null;
+  if (e instanceof Error && /not found|does not exist|no (?:account|record) data/i.test(e.message)) return null;
   throw e;
 }
 
