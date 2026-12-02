@@ -3,7 +3,7 @@
 // After backfill, all historical data is served from disk — zero RPC needed.
 
 import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, enqueueRpc } from "./chain/solana";
-import { getDiskCache, setDiskCache } from "./cache";
+import { getDiskCache, setDiskCache, writeUnlessDenied } from "./cache";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -178,13 +178,17 @@ async function backfill(fromSlot: number) {
       // For linked-list files: skip full read (would need sequential walk, not worth blocking backfill)
       // They'll be read on-demand and cached then
 
-      await setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
-        data: inlineData,
-        metadata,
-        signature: sig,
-      })));
-      cached++;
-      if (!firstSig) firstSig = sig;
+      const committed = await writeUnlessDenied(sig, () =>
+        setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
+          data: inlineData,
+          metadata,
+          signature: sig,
+        }))),
+      );
+      if (committed) {
+        cached++;
+        if (!firstSig) firstSig = sig;
+      }
     }
 
     paginationToken = json.result?.paginationToken;

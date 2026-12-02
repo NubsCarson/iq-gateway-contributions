@@ -25,6 +25,7 @@ import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
 import { isAlchemyEnabled, alchemyRpcUrl } from "./alchemy";
 import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
+import { deduped } from "../../cache/dedup";
 
 type Row = Record<string, unknown>;
 
@@ -116,6 +117,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   let provider = new JsonRpcProvider(primaryRpc);
   let primary = true;
   const metrics = { totalCalls: 0, errors: 0, fallbacks: 0 };
+  const inflight = new Map<string, Promise<unknown>>();
 
   // Runs fn inside: rpc-queue admission → SDK mutex (setNetwork) → retry loop.
   async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2, priority: Priority = "interactive"): Promise<T> {
@@ -165,7 +167,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
     getRpcMetrics: () => ({ ...metrics, network, alchemyEnabled: isAlchemyEnabled(), queue: getQueueStats() }),
 
     readAsset(txHash: string) {
-      return withRetry(async () => {
+      return deduped(inflight, `asset:${txHash.toLowerCase()}`, () => withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) throw new Error("transaction not found");
         const signer = tx.from;
@@ -195,7 +197,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           return { data: full, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
         }
         return { data, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
-      });
+      }));
     },
 
     listUserAssets(userAddress: string, limit = 20, before?: string) {
@@ -245,7 +247,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
     },
 
     readSingleRow(txHash: string): Promise<Row | null> {
-      return withRetry(async () => {
+      return deduped(inflight, `row:${txHash.toLowerCase()}`, () => withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) return null;
         const signer = tx.from;
@@ -271,7 +273,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           ? metadata
           : await iqlabs.reader.readSendCodeChain(onChainPath);
         return formatRow(txHash, data, null, signer, blockTime, tx.blockNumber);
-      });
+      }));
     },
 
     getNativeBalance(address: string): Promise<{ wei: bigint; formatted: string }> {

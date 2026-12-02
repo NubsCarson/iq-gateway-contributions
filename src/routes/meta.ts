@@ -1,8 +1,18 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
-import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import {
+  metaCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 
 export const metaRouter = new Hono();
+const inflight = new Map<string, Promise<RawMeta | null>>();
 
 interface RawMeta {
   filename?: string;
@@ -42,13 +52,21 @@ metaRouter.get("/:sig", async (c) => {
   // Fetch from chain
   if (!raw) {
     try {
-      const { metadata } = await readAsset(sig);
-      if (!metadata) return c.json({ error: "not found" }, 404);
-      raw = JSON.parse(metadata);
-      const rawStr = JSON.stringify(raw);
-      metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
-      await setDiskCache("meta", sig, rawStr);
+      raw = await deduped(inflight, cacheKey, async () => {
+        const { metadata } = await readAsset(sig);
+        if (!metadata) return null;
+        const parsed = JSON.parse(metadata) as RawMeta;
+        const rawStr = JSON.stringify(parsed);
+        const committed = await writeUnlessDenied(sig, async () => {
+          metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
+          await setDiskCache("meta", sig, rawStr);
+        });
+        if (!committed) throw new ContentDeniedError(sig);
+        return parsed;
+      });
+      if (!raw) return c.json({ error: "not found" }, 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "fetch failed";
       console.error("meta fetch error:", msg);
       return c.json({ error: "failed to fetch" }, 500);

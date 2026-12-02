@@ -1,6 +1,15 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import {
+  MemoryCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 
 export const tokenMetaRouter = new Hono();
 
@@ -45,12 +54,16 @@ tokenMetaRouter.get("/:sig", async (c) => {
         const { data } = await readAsset(sig);
         // A tx that exists but carries no code-in payload is a 404, not a 500.
         if (data === null || data === undefined) throw new Error("not found");
-        return typeof data === "string" ? data : new TextDecoder().decode(data);
+        const resolved = typeof data === "string" ? data : new TextDecoder().decode(data);
+        const committed = await writeUnlessDenied(sig, async () => {
+          tokenMetaCache.set(cacheKey, resolved, TTL.META_IMMUTABLE);
+          await setDiskCache("meta", cacheKey, Buffer.from(resolved));
+        });
+        if (!committed) throw new ContentDeniedError(sig);
+        return resolved;
       });
-
-      tokenMetaCache.set(cacheKey, body, TTL.META_IMMUTABLE);
-      await setDiskCache("meta", cacheKey, Buffer.from(body));
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       if (msg.includes("not found") || msg.includes("instruction not found")) {
         return c.json({ error: "not found" }, 404);

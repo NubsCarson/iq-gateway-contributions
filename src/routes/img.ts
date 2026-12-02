@@ -1,8 +1,18 @@
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 
 export const imgRouter = new Hono();
+const inflight = new Map<string, Promise<Buffer | null>>();
 
 imgRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
@@ -24,14 +34,21 @@ imgRouter.get("/:sig", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
+      buf = await deduped(inflight, cacheKey, async () => {
+        const { data } = await readAsset(sig);
+        if (!data) return null;
 
-      buf = decodeAssetData(data);
-
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("img", sig, buf);
+        const decoded = decodeAssetData(data);
+        const committed = await writeUnlessDenied(sig, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("img", sig, decoded);
+        });
+        if (!committed) throw new ContentDeniedError(sig);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("img fetch error:", msg);
       return c.text("failed to fetch", 500);
@@ -51,8 +68,11 @@ imgRouter.get("/:sig", async (c) => {
       if (decoded.toString("base64").replace(/=+$/, "") === match[2].replace(/=+$/, "") &&
           detectImageType(decoded) === match[1].toLowerCase()) {
         buf = decoded;
-        imageCache.set(cacheKey, buf, TTL.IMAGE);
-        await setDiskCache("img", sig, buf);
+        const committed = await writeUnlessDenied(sig, async () => {
+          imageCache.set(cacheKey, buf!, TTL.IMAGE);
+          await setDiskCache("img", sig, buf!);
+        });
+        if (!committed) return contentDeniedResponse(sig);
       }
     }
   }

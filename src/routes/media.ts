@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped } from "../cache";
+import { MemoryCache, TTL, deduped, writeUnlessDenied, contentDeniedResponse } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -38,7 +38,10 @@ mediaRouter.get("/:id", async (c) => {
     const bytes = Buffer.from(match[2], "base64");
     if (!bytes.length || bytes.toString("base64") !== match[2]) return c.json({ error: "invalid media encoding" }, 422);
     media = { mime: match[1].toLowerCase(), bytes };
-    cache.set(key, media, TTL.META_IMMUTABLE);
+    const committed = await writeUnlessDenied(id, () => {
+      cache.set(key, media!, TTL.META_IMMUTABLE);
+    });
+    if (!committed) return contentDeniedResponse(id);
   }
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",

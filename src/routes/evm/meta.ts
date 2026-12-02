@@ -1,9 +1,19 @@
 import { Hono } from "hono";
-import { metaCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import {
+  metaCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
 export const metaRouter = new Hono<EvmEnv>();
+const inflight = new Map<string, Promise<RawMeta | null>>();
 
 interface RawMeta {
   filename?: string;
@@ -36,13 +46,21 @@ metaRouter.get("/:txHash", async (c) => {
 
   if (!raw) {
     try {
-      const { metadata } = await chain.readAsset(txHash);
-      if (!metadata) return c.json({ error: "not found" }, 404);
-      raw = typeof metadata === "string" ? JSON.parse(metadata) : (metadata as RawMeta);
-      const rawStr = JSON.stringify(raw);
-      metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
-      await setDiskCache("meta", txHash, rawStr, network);
+      raw = await deduped(inflight, cacheKey, async () => {
+        const { metadata } = await chain.readAsset(txHash);
+        if (!metadata) return null;
+        const parsed = typeof metadata === "string" ? JSON.parse(metadata) : (metadata as RawMeta);
+        const rawStr = JSON.stringify(parsed);
+        const committed = await writeUnlessDenied(txHash, async () => {
+          metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
+          await setDiskCache("meta", txHash, rawStr, network);
+        });
+        if (!committed) throw new ContentDeniedError(txHash);
+        return parsed;
+      });
+      if (!raw) return c.json({ error: "not found" }, 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "fetch failed";
       if (msg.includes("not found") || msg.includes("Unexpected function")) {
         return c.json({ error: "not found" }, 404);

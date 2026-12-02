@@ -1,6 +1,15 @@
 import { Hono } from "hono";
 import { readAsset } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import {
+  MemoryCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 
 export const dataRouter = new Hono();
 
@@ -37,14 +46,18 @@ dataRouter.get("/:sig", async (c) => {
   try {
     const result = await deduped(inflight, cacheKey, async () => {
       const { data, metadata, signer, blockTime, slot } = await readAsset(sig);
-      return JSON.stringify({ data, metadata, signature: sig, signer, blockTime, slot });
+      const serialized = JSON.stringify({ data, metadata, signature: sig, signer, blockTime, slot });
+      const committed = await writeUnlessDenied(sig, async () => {
+        dataCache.set(cacheKey, serialized, TTL.META_IMMUTABLE);
+        await setDiskCache("meta", cacheKey, Buffer.from(serialized));
+      });
+      if (!committed) throw new ContentDeniedError(sig);
+      return serialized;
     });
-
-    dataCache.set(cacheKey, result, TTL.META_IMMUTABLE);
-    await setDiskCache("meta", cacheKey, Buffer.from(result));
 
     return c.json(JSON.parse(result));
   } catch (e: unknown) {
+    if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
     const msg = e instanceof Error ? e.message : "unknown error";
     if (msg.includes("not found") || msg.includes("instruction not found")) {
       return c.json({ data: null, metadata: "", signature: sig }, 404);

@@ -4,6 +4,7 @@
 // routers, even when the Host has a configured pinned site. Matches the
 // /<prefix> and /<prefix>/* shapes.
 export const RESERVED_GATEWAY_PATHS = [
+  "/.well-known",
   "/site",
   "/data",
   "/media",
@@ -22,7 +23,27 @@ export const RESERVED_GATEWAY_PATHS = [
   "/cache",
 ] as const;
 
+// Unconditionally detects RFC 8615 /.well-known paths across case, leading
+// slash, backslash, and percent-encoded variants so tenant sites can never
+// hijack ACME/TLS validation or security.txt.
+export function isWellKnownPath(path: string): boolean {
+  let decoded = path;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    // Malformed percent-encoding: still evaluate the raw path below.
+  }
+  for (const candidate of [path, decoded]) {
+    const normalized = candidate.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+    if (normalized === ".well-known" || normalized.startsWith(".well-known/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isReservedGatewayPath(path: string): boolean {
+  if (isWellKnownPath(path)) return true;
   for (const r of RESERVED_GATEWAY_PATHS) {
     if (path === r || path.startsWith(r + "/")) return true;
   }

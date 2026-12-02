@@ -1,11 +1,23 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import {
+  MemoryCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
+import { isWellKnownPath } from "../site-hosts";
 
 export const siteRouter = new Hono();
 
 const manifestCache = new MemoryCache<string>(200);
+const manifestReads = new Map<string, Promise<unknown>>();
 const fileCache = new MemoryCache<Buffer>(500);
+const fileReads = new Map<string, Promise<unknown>>();
 
 // Sequential read queue to avoid RPC rate limits.
 let readQueue: Promise<void> = Promise.resolve();
@@ -21,6 +33,17 @@ export interface Manifest {
   files: Record<string, string>; // path -> txId
 }
 
+function forbiddenWellKnownResponse(): Response {
+  return new Response("forbidden: /.well-known is reserved", {
+    status: 403,
+    headers: {
+      "Content-Type": "text/plain; charset=UTF-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 // Gateway format: { index: { path }, paths: { file: { id } } }
 // Iqoogle format: { "file": { txId, hash } }
 export function parseManifest(raw: Record<string, unknown>): Manifest {
@@ -28,16 +51,21 @@ export function parseManifest(raw: Record<string, unknown>): Manifest {
   let indexPath = "index.html";
 
   if (raw.paths && typeof raw.paths === "object") {
-    const paths = raw.paths as Record<string, { id: string }>;
+    const paths = raw.paths as Record<string, { id?: unknown } | undefined>;
     for (const [p, entry] of Object.entries(paths)) {
-      if (entry?.id) files[p] = entry.id;
+      if (isWellKnownPath(p)) continue;
+      if (typeof entry?.id === "string" && entry.id) files[p] = entry.id;
     }
-    if (raw.index && typeof raw.index === "object" && (raw.index as { path?: string }).path) {
-      indexPath = (raw.index as { path: string }).path;
+    if (raw.index && typeof raw.index === "object") {
+      const candidate = (raw.index as { path?: unknown }).path;
+      if (typeof candidate === "string" && candidate && !isWellKnownPath(candidate)) {
+        indexPath = candidate;
+      }
     }
   } else {
     for (const [p, entry] of Object.entries(raw)) {
-      if (entry && typeof entry === "object" && (entry as { txId?: string }).txId) {
+      if (isWellKnownPath(p)) continue;
+      if (entry && typeof entry === "object" && typeof (entry as { txId?: unknown }).txId === "string" && (entry as { txId: string }).txId) {
         files[p] = (entry as { txId: string }).txId;
       }
     }
@@ -84,48 +112,58 @@ async function fetchManifest(sig: string): Promise<Manifest> {
   const cached = manifestCache.get(key);
   if (cached) return JSON.parse(cached) as Manifest;
 
-  const disk = await getDiskCache("site", sig);
-  if (disk) {
-    const text = new TextDecoder().decode(disk);
-    manifestCache.set(key, text, TTL.META_IMMUTABLE);
-    return JSON.parse(text) as Manifest;
-  }
+  return deduped(manifestReads, key, async () => {
+    const disk = await getDiskCache("site", sig);
+    if (disk) {
+      const text = new TextDecoder().decode(disk);
+      manifestCache.set(key, text, TTL.META_IMMUTABLE);
+      return JSON.parse(text) as Manifest;
+    }
 
-  const backfillData = await getDiskCache("meta", `data:${sig}`);
-  if (backfillData) {
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(backfillData));
-      if (parsed.data) {
-        const decoded = decodeAssetData(parsed.data);
-        const text = decoded.toString("utf-8");
-        const raw = JSON.parse(text);
-        const manifest = parseManifest(raw);
-        if (Object.keys(manifest.files).length > 0) {
-          const normalized = JSON.stringify(manifest);
-          manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
-          await setDiskCache("site", sig, Buffer.from(normalized));
-          return manifest;
+    const backfillData = await getDiskCache("meta", `data:${sig}`);
+    if (backfillData) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(backfillData));
+        if (parsed.data) {
+          const decoded = decodeAssetData(parsed.data);
+          const text = decoded.toString("utf-8");
+          const raw = JSON.parse(text);
+          const manifest = parseManifest(raw);
+          if (Object.keys(manifest.files).length > 0) {
+            const normalized = JSON.stringify(manifest);
+            const committed = await writeUnlessDenied(sig, async () => {
+              manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
+              await setDiskCache("site", sig, Buffer.from(normalized));
+            });
+            if (!committed) throw new ContentDeniedError(sig);
+            return manifest;
+          }
         }
+      } catch (e) {
+        if (e instanceof ContentDeniedError) throw e;
       }
-    } catch {}
-  }
+    }
 
-  const { data } = await readAsset(sig);
-  if (!data) throw new Error("manifest not found");
+    const { data } = await readAsset(sig);
+    if (!data) throw new Error("manifest not found");
 
-  const decoded = decodeAssetData(data);
-  const text = decoded.toString("utf-8");
-  const raw = JSON.parse(text);
-  const manifest = parseManifest(raw);
+    const decoded = decodeAssetData(data);
+    const text = decoded.toString("utf-8");
+    const raw = JSON.parse(text);
+    const manifest = parseManifest(raw);
 
-  if (Object.keys(manifest.files).length === 0) {
-    throw new Error("invalid manifest: no files found");
-  }
+    if (Object.keys(manifest.files).length === 0) {
+      throw new Error("invalid manifest: no files found");
+    }
 
-  const normalized = JSON.stringify(manifest);
-  manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
-  await setDiskCache("site", sig, Buffer.from(normalized));
-  return manifest;
+    const normalized = JSON.stringify(manifest);
+    const committed = await writeUnlessDenied(sig, async () => {
+      manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
+      await setDiskCache("site", sig, Buffer.from(normalized));
+    });
+    if (!committed) throw new ContentDeniedError(sig);
+    return manifest;
+  });
 }
 
 async function fetchFile(sig: string): Promise<Buffer> {
@@ -134,36 +172,46 @@ async function fetchFile(sig: string): Promise<Buffer> {
   const cached = fileCache.get(key);
   if (cached) return cached;
 
-  const disk = await getDiskCache("site-file", diskKey);
-  if (disk) {
-    fileCache.set(key, disk, TTL.IMAGE);
-    return disk;
-  }
+  return deduped(fileReads, key, async () => {
+    const disk = await getDiskCache("site-file", diskKey);
+    if (disk) {
+      fileCache.set(key, disk, TTL.IMAGE);
+      return disk;
+    }
 
-  const backfillData = await getDiskCache("meta", `data:${sig}`);
-  if (backfillData) {
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(backfillData));
-      if (parsed.data) {
-        const buf = decodeAssetData(parsed.data, parsed.metadata);
+    const backfillData = await getDiskCache("meta", `data:${sig}`);
+    if (backfillData) {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(backfillData));
+        if (parsed.data) {
+          const buf = decodeAssetData(parsed.data, parsed.metadata);
+          const committed = await writeUnlessDenied(sig, async () => {
+            fileCache.set(key, buf, TTL.IMAGE);
+            await setDiskCache("site-file", diskKey, buf);
+          });
+          if (!committed) throw new ContentDeniedError(sig);
+          return buf;
+        }
+      } catch (e) {
+        if (e instanceof ContentDeniedError) throw e;
+      }
+    }
+
+    return enqueueRead(async () => {
+      const rechecked = fileCache.get(key);
+      if (rechecked) return rechecked;
+
+      const { data, metadata } = await readAsset(sig);
+      if (!data) throw new Error("file not found");
+
+      const buf = decodeAssetData(data, metadata);
+      const committed = await writeUnlessDenied(sig, async () => {
         fileCache.set(key, buf, TTL.IMAGE);
         await setDiskCache("site-file", diskKey, buf);
-        return buf;
-      }
-    } catch {}
-  }
-
-  return enqueueRead(async () => {
-    const rechecked = fileCache.get(key);
-    if (rechecked) return rechecked;
-
-    const { data, metadata } = await readAsset(sig);
-    if (!data) throw new Error("file not found");
-
-    const buf = decodeAssetData(data, metadata);
-    fileCache.set(key, buf, TTL.IMAGE);
-    await setDiskCache("site-file", diskKey, buf);
-    return buf;
+      });
+      if (!committed) throw new ContentDeniedError(sig);
+      return buf;
+    });
   });
 }
 
@@ -208,6 +256,7 @@ export function buildFileResponse(
   const isImmutable = !filePath.endsWith(".html") && !filePath.endsWith(".htm");
   const headers: Record<string, string> = {
     "Content-Type": mime,
+    "X-Content-Type-Options": "nosniff",
     "Cache-Control": isImmutable
       ? "public, max-age=31536000, immutable"
       : "public, max-age=300",
@@ -229,15 +278,25 @@ export function buildFileResponse(
   return new Response(new Uint8Array(buf), { status: 200, headers });
 }
 
+function plainSiteResponse(body: string, status: number): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
 export function resolveFile(manifest: Manifest, filePath: string): string | null {
   let p = filePath;
   if (!p || p === "/") p = manifest.indexPath;
   if (p.startsWith("/")) p = p.slice(1);
-  return manifest.files[p] ?? null;
+  if (isWellKnownPath(p)) return null;
+  return Object.hasOwn(manifest.files, p) && typeof manifest.files[p] === "string"
+    ? manifest.files[p]
+    : null;
 }
 
 // Request-scoped helper. No globals. Each call serves files from the manifest
-// passed in — never from any prior request's manifest.
+// passed in, never from any prior request's manifest.
 export async function serveManifestPath(input: {
   manifestSig: string;
   filePath: string;
@@ -248,14 +307,16 @@ export async function serveManifestPath(input: {
 }): Promise<Response> {
   const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range } = input;
 
+  if (isWellKnownPath(filePath) || (indexPath && isWellKnownPath(indexPath))) {
+    return forbiddenWellKnownResponse();
+  }
+
   let manifest: Manifest;
   try {
     manifest = await fetchManifest(manifestSig);
   } catch (e) {
-    return new Response(
-      `manifest error: ${e instanceof Error ? e.message : "unknown"}`,
-      { status: 404, headers: { "Content-Type": "text/plain" } },
-    );
+    if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
+    return plainSiteResponse(`manifest error: ${e instanceof Error ? e.message : "unknown"}`, 404);
   }
 
   const effectiveIndex = indexPath ?? manifest.indexPath;
@@ -275,36 +336,33 @@ export async function serveManifestPath(input: {
     targetTxId = resolveFile(lookupManifest, effectiveIndex);
     servePath = effectiveIndex;
   } else {
-    return new Response("not found", {
-      status: 404,
-      headers: { "Content-Type": "text/plain" },
-    });
+    return plainSiteResponse("not found", 404);
+  }
+
+  if (isWellKnownPath(servePath)) {
+    return forbiddenWellKnownResponse();
   }
 
   if (!targetTxId) {
-    return new Response("not found", {
-      status: 404,
-      headers: { "Content-Type": "text/plain" },
-    });
+    return plainSiteResponse("not found", 404);
   }
 
   let buf: Buffer;
   try {
     buf = await fetchFile(targetTxId);
   } catch (e) {
-    return new Response(
-      `file error: ${e instanceof Error ? e.message : "unknown"}`,
-      { status: 500, headers: { "Content-Type": "text/plain" } },
-    );
+    if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
+    return plainSiteResponse(`file error: ${e instanceof Error ? e.message : "unknown"}`, 500);
   }
 
   const res = buildFileResponse(buf, servePath, range);
-  // A range request wants bytes, not a 304 — only short-circuit to Not Modified
+
+  // A range request wants bytes, not a 304, so only short-circuit to Not Modified
   // for full requests.
   if (res.status !== 206) {
     const etag = res.headers.get("ETag");
     if (etag && ifNoneMatch === etag) {
-      return new Response(null, { status: 304, headers: { ETag: etag } });
+      return new Response(null, { status: 304, headers: { ETag: etag, "X-Content-Type-Options": "nosniff" } });
     }
   }
   return res;
@@ -321,6 +379,7 @@ siteRouter.get("/:sig/manifest", async (c) => {
     const manifest = await fetchManifest(sig);
     return c.json({ manifestSig: sig, ...manifest });
   } catch (e) {
+    if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
     return c.text(
       `manifest error: ${e instanceof Error ? e.message : "unknown"}`,
       404,
@@ -341,6 +400,10 @@ siteRouter.get("/:sig{.+}", async (c) => {
     return c.text("invalid manifest signature", 400);
   }
 
+  if (isWellKnownPath(filePath)) {
+    return forbiddenWellKnownResponse();
+  }
+
   const response = await serveManifestPath({
     manifestSig,
     filePath,
@@ -349,10 +412,5 @@ siteRouter.get("/:sig{.+}", async (c) => {
     range: c.req.header("Range") ?? null,
   });
 
-  if (response.status === 304) return c.body(null, 304);
-
-  const headers: Record<string, string> = {};
-  response.headers.forEach((v, k) => { headers[k] = v; });
-  const body = await response.arrayBuffer();
-  return c.body(body, response.status as 200 | 206, headers);
+  return response;
 });

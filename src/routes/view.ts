@@ -2,10 +2,20 @@ import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
 import { isPreformattedText } from "../inscription-layout";
 import { RENDER_REVISION, SOLANA_INTERNET_LOGO } from "../branding";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 import { escapeMarkup } from "./render";
 
 export const viewRouter = new Hono();
+const inflight = new Map<string, Promise<Buffer | null>>();
 
 // ── small helpers ──────────────────────────────────────────────────────────
 function humanSize(n: number): string {
@@ -258,12 +268,20 @@ viewRouter.get("/:sig", async (c) => {
   }
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
-      buf = decodeAssetData(data);
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("view", sig, buf);
+      buf = await deduped(inflight, cacheKey, async () => {
+        const { data } = await readAsset(sig);
+        if (!data) return null;
+        const decoded = decodeAssetData(data);
+        const committed = await writeUnlessDenied(sig, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("view", sig, decoded);
+        });
+        if (!committed) throw new ContentDeniedError(sig);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       if (msg.includes("abort")) return c.text("timeout", 504);
       console.error("view fetch error:", msg);

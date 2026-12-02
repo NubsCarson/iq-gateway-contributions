@@ -1,9 +1,19 @@
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
 export const imgRouter = new Hono<EvmEnv>();
+const inflight = new Map<string, Promise<Buffer | null>>();
 
 imgRouter.get("/:txHash", async (c) => {
   let txHash = c.req.param("txHash");
@@ -26,12 +36,20 @@ imgRouter.get("/:txHash", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await chain.readAsset(txHash);
-      if (!data) return c.text("not found", 404);
-      buf = chain.decodeAssetData(data);
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("img", txHash, buf, network);
+      buf = await deduped(inflight, cacheKey, async () => {
+        const { data } = await chain.readAsset(txHash);
+        if (!data) return null;
+        const decoded = chain.decodeAssetData(data);
+        const committed = await writeUnlessDenied(txHash, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("img", txHash, decoded, network);
+        });
+        if (!committed) throw new ContentDeniedError(txHash);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("img fetch error:", msg);
       return c.text("failed to fetch", 500);
@@ -54,8 +72,11 @@ imgRouter.get("/:txHash", async (c) => {
         if (decoded.toString("base64").replace(/=+$/, "") === match[2].replace(/=+$/, "") &&
             chain.detectImageType(decoded) === match[1].toLowerCase()) {
           buf = decoded;
-          imageCache.set(cacheKey, buf, TTL.IMAGE);
-          await setDiskCache("img", txHash, buf, network);
+          const committed = await writeUnlessDenied(txHash, async () => {
+            imageCache.set(cacheKey, buf!, TTL.IMAGE);
+            await setDiskCache("img", txHash, buf!, network);
+          });
+          if (!committed) return contentDeniedResponse(txHash);
         }
       }
     }

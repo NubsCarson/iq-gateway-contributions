@@ -1,9 +1,19 @@
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../../cache";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
 export const renderRouter = new Hono<EvmEnv>();
+const inflight = new Map<string, Promise<Buffer | "image" | null>>();
 
 let Resvg: any = null;
 try {
@@ -150,24 +160,35 @@ renderRouter.get("/:txHash", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await chain.readAsset(txHash);
-      if (!data) return c.text("not found", 404);
-      const decoded = chain.decodeAssetData(data);
-      if (chain.detectImageType(decoded)) return c.redirect(`/img/${txHash}`, 302);
-      const text = decoded.toString("utf-8");
-      const svg = generateSvg(text, txHash);
-      if (isPng) {
-        const resvg = new Resvg(svg, {
-          fitTo: { mode: "width" as const, value: 800 },
-          font: { fontFiles: ["./fonts/DejaVuSansMono-Bold.ttf", "./fonts/DejaVuSansMono.ttf"], loadSystemFonts: true },
+      const outcome = await deduped(inflight, cacheKey, async () => {
+        const { data } = await chain.readAsset(txHash);
+        if (!data) return null;
+        const decoded = chain.decodeAssetData(data);
+        if (chain.detectImageType(decoded)) return "image" as const;
+        const text = decoded.toString("utf-8");
+        const svg = generateSvg(text, txHash);
+        let renderedBuf: Buffer;
+        if (isPng) {
+          const resvg = new Resvg(svg, {
+            fitTo: { mode: "width" as const, value: 800 },
+            font: { fontFiles: ["./fonts/DejaVuSansMono-Bold.ttf", "./fonts/DejaVuSansMono.ttf"], loadSystemFonts: true },
+          });
+          renderedBuf = Buffer.from(resvg.render().asPng());
+        } else {
+          renderedBuf = Buffer.from(svg, "utf-8");
+        }
+        const committed = await writeUnlessDenied(txHash, async () => {
+          imageCache.set(cacheKey, renderedBuf, TTL.IMAGE);
+          await setDiskCache("render", txHash, renderedBuf, network);
         });
-        buf = Buffer.from(resvg.render().asPng());
-      } else {
-        buf = Buffer.from(svg, "utf-8");
-      }
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("render", txHash, buf, network);
+        if (!committed) throw new ContentDeniedError(txHash);
+        return renderedBuf;
+      });
+      if (outcome === null) return c.text("not found", 404);
+      if (outcome === "image") return c.redirect(`/img/${txHash}`, 302);
+      buf = outcome;
     } catch (e) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       console.error("render error:", e instanceof Error ? e.message : e);
       return c.text("failed to render", 500);
     }

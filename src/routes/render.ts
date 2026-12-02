@@ -1,9 +1,19 @@
 import { IQ_LOGO, SOLANA_INTERNET_LOGO, RENDER_REVISION } from "../branding";
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../cache";
 
 export const renderRouter = new Hono();
+const inflight = new Map<string, Promise<Buffer | "image" | null>>();
 
 // Load resvg for PNG output
 let Resvg: any = null;
@@ -211,32 +221,43 @@ renderRouter.get("/:sig", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
+      const outcome = await deduped(inflight, cacheKey, async () => {
+        const { data } = await readAsset(sig);
+        if (!data) return null;
 
-      const decoded = decodeAssetData(data);
-      if (detectImageType(decoded)) return c.redirect(`/img/${sig}`, 302);
-      const text = decoded.toString("utf-8");
+        const decoded = decodeAssetData(data);
+        if (detectImageType(decoded)) return "image" as const;
+        const text = decoded.toString("utf-8");
 
-      const svg = generateSvg(text, sig);
+        const svg = generateSvg(text, sig);
 
-      if (isPng) {
-        const resvg = new Resvg(svg, {
-          fitTo: { mode: "width" as const, value: 800 },
-          font: {
-            fontFiles: ["./fonts/DejaVuSansMono-Bold.ttf", "./fonts/DejaVuSansMono.ttf"],
-            loadSystemFonts: true,
-          },
+        let renderedBuf: Buffer;
+        if (isPng) {
+          const resvg = new Resvg(svg, {
+            fitTo: { mode: "width" as const, value: 800 },
+            font: {
+              fontFiles: ["./fonts/DejaVuSansMono-Bold.ttf", "./fonts/DejaVuSansMono.ttf"],
+              loadSystemFonts: true,
+            },
+          });
+          const rendered = resvg.render();
+          renderedBuf = Buffer.from(rendered.asPng());
+        } else {
+          renderedBuf = Buffer.from(svg, "utf-8");
+        }
+
+        const committed = await writeUnlessDenied(sig, async () => {
+          imageCache.set(cacheKey, renderedBuf, TTL.IMAGE);
+          await setDiskCache("render", renderKey, renderedBuf);
         });
-        const rendered = resvg.render();
-        buf = Buffer.from(rendered.asPng());
-      } else {
-        buf = Buffer.from(svg, "utf-8");
-      }
-
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("render", renderKey, buf);
+        if (!committed) throw new ContentDeniedError(sig);
+        return renderedBuf;
+      });
+      if (outcome === null) return c.text("not found", 404);
+      if (outcome === "image") return c.redirect(`/img/${sig}`, 302);
+      buf = outcome;
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("render error:", msg);
       return c.text("failed to render", 500);

@@ -1,12 +1,22 @@
 import { isPreformattedText } from "../../inscription-layout";
 import { Hono } from "hono";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../../cache";
+import {
+  imageCache,
+  TTL,
+  getDiskCache,
+  setDiskCache,
+  deduped,
+  ContentDeniedError,
+  writeUnlessDenied,
+  contentDeniedResponse,
+} from "../../cache";
 import { escapeMarkup } from "./render";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 import { NETWORKS, type NetworkMode } from "../../chain/evm/networks";
 
 export const viewRouter = new Hono<EvmEnv>();
+const inflight = new Map<string, Promise<Buffer | null>>();
 
 // explorerTxUrl points at the chain's block explorer for this tx (Blockscout on
 // Robinhood, etc). The footer carries two actions on the ON-CHAIN side: a
@@ -135,12 +145,20 @@ viewRouter.get("/:txHash", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await chain.readAsset(txHash);
-      if (!data) return c.text("not found", 404);
-      buf = chain.decodeAssetData(data);
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("view", txHash, buf, network);
+      buf = await deduped(inflight, cacheKey, async () => {
+        const { data } = await chain.readAsset(txHash);
+        if (!data) return null;
+        const decoded = chain.decodeAssetData(data);
+        const committed = await writeUnlessDenied(txHash, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("view", txHash, decoded, network);
+        });
+        if (!committed) throw new ContentDeniedError(txHash);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
+      if (e instanceof ContentDeniedError) return contentDeniedResponse(e.id);
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("view fetch error:", msg);
       return c.text("failed to fetch", 500);
