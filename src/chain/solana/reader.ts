@@ -1,22 +1,25 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
-import iqlabs from "@iqlabs-official/solana-sdk";
+import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
 import {
   isHeliusEnabled,
   HELIUS_RPC,
+  getHeliusRpcUrls,
   heliusGetAllSignatures,
   heliusGetSignatures,
   heliusBatchGetTransactions,
 } from "./helius";
+import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
 
-const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
+const RPC_ENDPOINTS: string[] = Array.from(new Set([...getHeliusRpcUrls(), FALLBACK_RPC]));
+const PRIMARY_RPC = RPC_ENDPOINTS[0];
+const RPC_CONNECTIONS: Connection[] = RPC_ENDPOINTS.map((url) => new Connection(url));
 
 iqlabs.setRpcUrl(PRIMARY_RPC);
-let solConnection = new Connection(PRIMARY_RPC);
 const assetReadRps = process.env.SOLANA_ASSET_READ_RPS === undefined
   ? undefined : Number(process.env.SOLANA_ASSET_READ_RPS);
 if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRps <= 0)) {
@@ -24,7 +27,7 @@ if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRp
 }
 
 if (isHeliusEnabled()) {
-  console.log("[reader] Helius RPC enabled — using batch transactions + enhanced endpoints");
+  console.log("[reader] Helius RPC enabled (batch transactions + enhanced endpoints)");
 }
 
 // ─── RPC metrics ─────────────────────────────────────────────────────────────
@@ -45,12 +48,70 @@ export function getRpcMetrics() {
   };
 }
 
+function isFailoverError(msg: string): boolean {
+  return msg.includes("fetch failed") ||
+    msg.includes("ECONNREFUSED") ||
+    msg.includes("503") ||
+    msg.includes("max usage reached");
+}
+
 // ─── Queue + retry wrapper ───────────────────────────────────────────────────
 //
-// Every call goes through the in-process queue (src/chain/rpc-queue.ts). The
-// retry logic stays here — it's about RPC failure modes, not scheduling, so it
-// runs inside the job after admission. 429 backoffs voluntarily yield the slot
-// before retrying so a struggling key doesn't hog concurrency.
+// Every call goes through the in-process queue (src/chain/rpc-queue.ts).
+// withSolanaRpc passes an immutable Connection per attempt instead of mutating
+// a module-global Connection, avoiding concurrency races during failover.
+
+const MAX_RPC_RETRIES = 2;
+
+export async function withSolanaRpc<T>(
+  fn: (conn: Connection) => Promise<T>,
+  priority: Priority = "interactive",
+): Promise<T> {
+  return enqueueRpc(priority, async () => {
+    metrics.totalCalls++;
+    for (let attempt = 0; attempt <= MAX_RPC_RETRIES; attempt++) {
+      let sawRateLimit = false;
+      for (let idx = 0; idx < RPC_CONNECTIONS.length; idx++) {
+        try {
+          return await fn(RPC_CONNECTIONS[idx]);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          const hasNext = idx < RPC_CONNECTIONS.length - 1;
+
+          if (msg.includes("429")) {
+            metrics.rateLimited++;
+            sawRateLimit = true;
+            if (hasNext) {
+              metrics.fallbacks++;
+              continue;
+            }
+            break;
+          }
+
+          if (isFailoverError(msg) && hasNext) {
+            metrics.fallbacks++;
+            console.warn(`[reader] RPC endpoint ${idx} failed (${msg}), trying next endpoint`);
+            continue;
+          }
+
+          metrics.errors++;
+          throw e;
+        }
+      }
+
+      if (sawRateLimit && attempt < MAX_RPC_RETRIES) {
+        const delay = 1000 * 2 ** attempt;
+        console.warn(`[reader] 429 rate-limited across endpoints, retry ${attempt + 1}/${MAX_RPC_RETRIES} after ${delay}ms`);
+        await new Promise((r) => setTimeout(r, delay));
+        continue;
+      }
+
+      metrics.errors++;
+      throw new Error("Solana RPC 429 rate-limited across all endpoints");
+    }
+    throw new Error("unreachable");
+  });
+}
 
 async function withRetry<T>(
   fn: () => Promise<T>,
@@ -73,16 +134,14 @@ async function withRetry<T>(
           continue;
         }
 
-        if (i === 0 && (msg.includes("fetch failed") || msg.includes("ECONNREFUSED") || msg.includes("503") || msg.includes("max usage reached"))) {
+        if (i === 0 && FALLBACK_RPC !== PRIMARY_RPC && isFailoverError(msg)) {
           metrics.fallbacks++;
           console.warn(`[reader] Primary RPC failed (${msg}), trying fallback`);
           iqlabs.setRpcUrl(FALLBACK_RPC);
-          solConnection = new Connection(FALLBACK_RPC);
           try {
             return await fn();
           } finally {
             iqlabs.setRpcUrl(PRIMARY_RPC);
-            solConnection = new Connection(PRIMARY_RPC);
           }
         }
 
@@ -139,8 +198,8 @@ export function detectImageType(buf: Buffer): string | null {
 }
 
 export async function readAsset(txSig: string) {
-  const tx = await withRetry(() =>
-    solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+  const tx = await withSolanaRpc((conn) =>
+    conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
   if (!tx) throw new Error("transaction not found");
 
@@ -156,6 +215,54 @@ export async function readAsset(txSig: string) {
     blockTime: tx.blockTime ?? null,
     slot: tx.slot,
   };
+}
+
+/** Decode outer code-in metadata from a fetched VersionedTransactionResponse without fetching session or linked-list chunks. */
+export function decodeOuterCodeInFromTx(tx: VersionedTransactionResponse): {
+  onChainPath: string;
+  metadata: string;
+  inlineData: string | null;
+} | null {
+  const message = tx.transaction.message;
+  const accountKeys = message.getAccountKeys(tx.meta?.loadedAddresses ? { accountKeysFromLookups: tx.meta.loadedAddresses } : undefined);
+  for (const ix of message.compiledInstructions) {
+    const programId = accountKeys.get(ix.programIdIndex);
+    if (!programId || programId.toBase58() !== PROGRAM_ID_B58) continue;
+    const decoded = instructionCoder.decode(Buffer.from(ix.data));
+    if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
+
+    const d = decoded.data as { on_chain_path?: string; metadata?: string };
+    const onChainPath = d.on_chain_path ?? "";
+    const rawMetadata = d.metadata ?? "";
+    if (onChainPath.length > 0) {
+      return { onChainPath, metadata: rawMetadata, inlineData: null };
+    }
+    let inlineData: string | null = null;
+    let cleanedMetadata = rawMetadata;
+    try {
+      const parsed = JSON.parse(rawMetadata);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, "data")) {
+        const val = parsed.data;
+        delete parsed.data;
+        cleanedMetadata = JSON.stringify(parsed);
+        if (typeof val === "string") inlineData = val;
+        else if (val !== undefined && val !== null) inlineData = JSON.stringify(val);
+      }
+    } catch {}
+    return { onChainPath, metadata: cleanedMetadata, inlineData };
+  }
+  return null;
+}
+
+/** Read outer inscription metadata from a single getTransaction call without downloading session/linked-list chunks. */
+export async function readAssetMeta(txSig: string): Promise<{ metadata: string; onChainPath: string }> {
+  const tx = await withSolanaRpc((conn) =>
+    conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+  );
+  if (!tx || tx.meta?.err) throw new Error("transaction not found");
+  const outer = decodeOuterCodeInFromTx(tx);
+  if (!outer) throw new Error("user_inventory_code_in instruction not found");
+  return { metadata: outer.metadata, onChainPath: outer.onChainPath };
 }
 
 export async function listUserAssets(userPubkey: string, limit = 20, before?: string) {
@@ -189,8 +296,8 @@ export async function fetchRecentSignatures(
     }
   }
 
-  return withRetry(async () => {
-    const sigs = await solConnection.getSignaturesForAddress(
+  return withSolanaRpc(async (conn) => {
+    const sigs = await conn.getSignaturesForAddress(
       new PublicKey(tablePda), { limit, ...(before && { before }) },
     );
     return sigs.map((s: { signature: string }) => s.signature);
@@ -248,19 +355,33 @@ export async function readSingleRow(
   sig: string,
   preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
 ): Promise<Record<string, unknown> | null> {
+  const tx = await withSolanaRpc((conn) =>
+    conn.getTransaction(sig, { maxSupportedTransactionVersion: 1 }),
+  );
+  if (!tx || tx.meta?.err) return null;
+
+  const signer = preloaded?.signer ?? tx.transaction.message.getAccountKeys().get(0)?.toBase58();
+  const blockTime = preloaded?.blockTime ?? (tx.blockTime ?? undefined);
+
+  const outer = decodeOuterCodeInFromTx(tx);
+  if (!outer) return null;
+  const onChainPath = preloaded?.onChainPath ?? outer.onChainPath;
+
+  // Inline rows decode directly from the single outer tx with zero extra RPC calls.
+  if (outer.onChainPath.length === 0) {
+    return formatRow(sig, outer.inlineData, outer.metadata, signer, blockTime, onChainPath);
+  }
+
+  // Session or linked-list row: pass the already-fetched tx to SDK so we never double-fetch it.
   return withRetry(async () => {
     try {
-      // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
-      // undecodable path (see readMultipleRows fallback).
-      const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
-      const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
-        needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
-      ]);
-      const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
-      const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
-      return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
+      const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(
+        tx,
+        assetReadRps === undefined ? undefined : {
+          maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
+        },
+      );
+      return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, onChainPath);
     } catch (err) {
       if (err instanceof Error && err.message.includes("instruction not found")) {
         return null;
@@ -273,8 +394,6 @@ export async function readSingleRow(
 // Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
 
 const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
-import { contract } from "@iqlabs-official/solana-sdk";
-import { recordSignerSig } from "./signer-index";
 const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
 const CODE_IN_NAMES = new Set([
   "user_inventory_code_in", "user_inventory_code_in_for_free",

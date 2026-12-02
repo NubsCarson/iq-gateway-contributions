@@ -1,18 +1,15 @@
 import { Hono } from "hono";
-import { Connection, PublicKey, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { PublicKey, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { getAssociatedTokenAddress, getAccount, TokenAccountNotFoundError } from "@solana/spl-token";
-import { getTableMetaCached } from "../chain/solana";
+import { getTableMetaCached, withSolanaRpc } from "../chain/solana";
 import { MemoryCache } from "../cache";
 import { isValidPublicKey } from "../utils";
 
 export const gateRouter = new Hono();
 
 const MIN_SOL_FOR_POST = 0.005;
-const GATE_CHECK_TTL = 30_000; // 30s — token balances can change quickly enough
+const GATE_CHECK_TTL = 30_000; // 30s: token balances can change quickly enough
 
-const gateRpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 const gateCache = new MemoryCache<string>(2000);
 
 // GET /gate/:tablePda/check/:wallet
@@ -35,7 +32,7 @@ gateRouter.get("/:tablePda/check/:wallet", async (c) => {
     if (!meta) return c.json({ error: "table not found" }, 404);
 
     const walletKey = new PublicKey(wallet);
-    const lamports = await gateRpc.getBalance(walletKey);
+    const lamports = await withSolanaRpc((conn) => conn.getBalance(walletKey));
     const sol = lamports / LAMPORTS_PER_SOL;
     const meetsSol = sol >= MIN_SOL_FOR_POST;
 
@@ -44,7 +41,7 @@ gateRouter.get("/:tablePda/check/:wallet", async (c) => {
     if (meta.gate) {
       try {
         const ata = await getAssociatedTokenAddress(new PublicKey(meta.gate.mint), walletKey);
-        const account = await getAccount(gateRpc, ata);
+        const account = await withSolanaRpc((conn) => getAccount(conn, ata));
         tokenBalance = Number(account.amount);
       } catch (err) {
         // No ATA = zero balance (not an error from the user's perspective)

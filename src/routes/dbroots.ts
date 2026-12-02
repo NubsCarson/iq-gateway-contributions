@@ -8,10 +8,11 @@
 // registration is the only thing that mutates them), so a long TTL is fine.
 
 import { Hono } from "hono";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import bs58 from "bs58";
 import { contract, utils } from "@iqlabs-official/solana-sdk";
+import { withSolanaRpc } from "../chain/solana";
 import { MemoryCache } from "../cache";
 
 export const dbrootsRouter = new Hono();
@@ -22,10 +23,6 @@ const accountCoder = new BorshAccountsCoder(contract.IQ_IDL);
 // coder (not a hardcoded array) keeps this resilient if the program is ever
 // redeployed under a different program/account name.
 const DBROOT_DISCRIMINATOR = accountCoder.accountDiscriminator("DbRoot");
-
-const rpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 
 /** One table hint as stored in db_root.table_seeds / global_table_seeds,
  *  with the table PDA pre-derived so clients only need a string compare.
@@ -145,16 +142,19 @@ function decodeDbRoot(pda: PublicKey, raw: Buffer): DbRootEntry {
 }
 
 async function fetchAllDbRoots(): Promise<DbRootsPayload> {
-  const accounts = await rpc.getProgramAccounts(PROGRAM_ID, {
-    filters: [
-      {
-        memcmp: {
-          offset: 0,
-          bytes: bs58.encode(DBROOT_DISCRIMINATOR),
+  const accounts = await withSolanaRpc(
+    (conn) => conn.getProgramAccounts(PROGRAM_ID, {
+      filters: [
+        {
+          memcmp: {
+            offset: 0,
+            bytes: bs58.encode(DBROOT_DISCRIMINATOR),
+          },
         },
-      },
-    ],
-  });
+      ],
+    }),
+    "background",
+  );
 
   const dbroots: DbRootEntry[] = [];
   for (const { pubkey, account } of accounts) {

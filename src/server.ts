@@ -5,7 +5,6 @@ import { logger } from "hono/logger";
 import { serveStatic } from "hono/bun";
 import { initCacheStore } from "./cache/store";
 import { initChain } from "./chain";
-import type { Context, Next } from "hono";
 import type { EvmWrapper } from "./chain/wrappers";
 
 // Three boot modes, chosen by IQ_CHAIN:
@@ -199,6 +198,14 @@ if (MODE === "evm") {
   }
   mountDocs(app, openapiSpec, "IQ Gateway API (multi-chain)");
 
+  // Host-based *.sol.site routing must also run in default multi mode whenever Solana is active.
+  if (wrappers.solana) {
+    const { serveManifestPath } = await import("./routes/site");
+    const { resolveDomainToSig } = await import("./chain/solana/sns");
+    const { createSolSiteMiddleware } = await import("./site-hosts");
+    app.use("/*", createSolSiteMiddleware({ resolveDomainToSig, serveManifestPath }));
+  }
+
   app.get("/health", async (c) => {
     const { getStats } = await import("./cache/store");
     const disk = await getStats().catch(() => null);
@@ -271,7 +278,7 @@ if (MODE === "evm") {
 // ─── Solana mount helper (shared by locked-solana + multi) ───────────────────
 
 async function bootSolana(target: Hono<any>): Promise<void> {
-  const { Connection } = await import("@solana/web3.js");
+  const { withSolanaRpc } = await import("./chain/solana");
 
   const GENESIS_HASHES: Record<string, string> = {
     "mainnet-beta": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
@@ -287,8 +294,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
     const expected = GENESIS_HASHES[cluster];
     if (!expected) { console.error(`Invalid SOLANA_CLUSTER: ${cluster}`); process.exit(1); }
     try {
-      const conn = new Connection(rpc);
-      const actual = await conn.getGenesisHash();
+      const actual = await withSolanaRpc((conn) => conn.getGenesisHash());
       if (actual !== expected) {
         console.error(`RPC cluster mismatch! SOLANA_CLUSTER=${cluster} but RPC returned genesis hash for a different network`);
         process.exit(1);
@@ -305,7 +311,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   const r = await import("./routes/index");
   const { serveManifestPath } = await import("./routes/site");
   const { resolveDomainToSig } = await import("./chain/solana/sns");
-  const { isReservedGatewayPath, normalizeHost, isSafePath } = await import("./site-hosts");
+  const { createSolSiteMiddleware } = await import("./site-hosts");
 
   target.route("/meta", r.metaRouter);
   target.route("/token-meta", r.tokenMetaRouter);
@@ -341,33 +347,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
     mountDocs(target, openapiSpec, "IQ Gateway API");
     target.route("/", r.healthRouter);
 
-    target.use("/*", async (c: Context, next: Next) => {
-      if (isReservedGatewayPath(c.req.path)) return next();
-      const host = normalizeHost(c.req.header("host"));
-      if (!host) return next();
-      const SOL_SITE = ".sol.site";
-      if (!host.endsWith(SOL_SITE)) return next();
-      const domain = host.slice(0, -SOL_SITE.length);
-      if (!domain) return next();
-      const resolved = await resolveDomainToSig(domain);
-      if (!resolved) return next();
-      if (!isSafePath(c.req.path)) return c.text("bad path", 400);
-      const slash = resolved.indexOf("/");
-      const sig = slash === -1 ? resolved : resolved.slice(0, slash);
-      const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
-      const reqPath = c.req.path;
-      const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
-      const response = await serveManifestPath({
-        manifestSig: sig, filePath, spaFallback: true,
-        ifNoneMatch: c.req.header("If-None-Match") ?? null,
-        range: c.req.header("Range") ?? null,
-      });
-      if (response.status === 304) return c.body(null, 304);
-      const headers: Record<string, string> = {};
-      response.headers.forEach((v, k) => { headers[k] = v; });
-      const body = await response.arrayBuffer();
-      return c.body(body, response.status as 200 | 206, headers);
-    });
+    target.use("/*", createSolSiteMiddleware({ resolveDomainToSig, serveManifestPath }));
 
     target.get("/", homeHandler);
     const { startBackfill } = await import("./backfill");

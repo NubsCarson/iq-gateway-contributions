@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped } from "../cache";
+import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -14,6 +14,24 @@ const MAX_ENCODED_BYTES = 8 * 1024 * 1024;
 const cache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
 const inflight = new Map<string, Promise<Record<string, unknown> | null>>();
 
+function encodeDiskMedia(mime: string, bytes: Buffer): Buffer {
+  const mimeBuf = Buffer.from(mime, "utf8");
+  const out = Buffer.allocUnsafe(1 + mimeBuf.length + bytes.length);
+  out[0] = mimeBuf.length;
+  mimeBuf.copy(out, 1);
+  bytes.copy(out, 1 + mimeBuf.length);
+  return out;
+}
+
+function decodeDiskMedia(buf: Buffer): { mime: string; bytes: Buffer } | null {
+  if (buf.length < 2) return null;
+  const mimeLen = buf[0];
+  if (mimeLen === 0 || 1 + mimeLen >= buf.length) return null;
+  const mime = buf.subarray(1, 1 + mimeLen).toString("utf8");
+  if (!MEDIA_TYPES.has(mime)) return null;
+  return { mime, bytes: buf.subarray(1 + mimeLen) };
+}
+
 export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> } }>();
 
 mediaRouter.get("/:id", async (c) => {
@@ -23,7 +41,18 @@ mediaRouter.get("/:id", async (c) => {
     return c.json({ error: "invalid transaction ID" }, 400);
   }
   const key = `${chain.network}:media:${id}`;
+  const diskKey = `media:${id}`;
   let media = cache.get(key);
+  if (!media) {
+    const disk = await getDiskCache("img", diskKey, chain.network);
+    if (disk) {
+      const decoded = decodeDiskMedia(disk);
+      if (decoded) {
+        media = decoded;
+        cache.set(key, media, TTL.META_IMMUTABLE);
+      }
+    }
+  }
   if (!media) {
     let row;
     try { row = await deduped(inflight, key, () => chain.readSingleRow(id)); }
@@ -39,6 +68,7 @@ mediaRouter.get("/:id", async (c) => {
     if (!bytes.length || bytes.toString("base64") !== match[2]) return c.json({ error: "invalid media encoding" }, 422);
     media = { mime: match[1].toLowerCase(), bytes };
     cache.set(key, media, TTL.META_IMMUTABLE);
+    await setDiskCache("img", diskKey, encodeDiskMedia(media.mime, media.bytes), chain.network);
   }
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",

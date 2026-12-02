@@ -28,6 +28,11 @@ export const HELIUS_RPC = HELIUS_KEYS.length > 0 && HELIUS_RPC_BASE
   ? `${HELIUS_RPC_BASE}/?api-key=${HELIUS_KEYS[0]}`
   : null;
 
+export function getHeliusRpcUrls(): string[] {
+  if (!HELIUS_RPC_BASE || HELIUS_KEYS.length === 0) return [];
+  return HELIUS_KEYS.map((key) => `${HELIUS_RPC_BASE}/?api-key=${key}`);
+}
+
 export function isHeliusEnabled(): boolean {
   return HELIUS_KEYS.length > 0 && HELIUS_RPC_BASE !== null;
 }

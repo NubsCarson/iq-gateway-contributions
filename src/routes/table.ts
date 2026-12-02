@@ -1,10 +1,10 @@
 import { Hono, type Context } from "hono";
 import { streamSSE, type SSEStreamingApi } from "hono/streaming";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
-import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
+import { fetchSignatureIndex, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached, withSolanaRpc } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
@@ -809,52 +809,7 @@ tableRouter.get("/:tablePda/slice", async (c) => {
   const key = cacheKey("slice", tablePda, ...sigs);
 
   async function fetchSlice(): Promise<string> {
-    const rows: Array<Record<string, unknown>> = [];
-    const uncached: string[] = [];
-
-    for (const sig of sigs) {
-      const rowKey = cacheKey("row", sig);
-      const mem = sliceCache.get(rowKey);
-      if (mem) {
-        if (mem !== "null") rows.push(JSON.parse(mem));
-        continue;
-      }
-      const disk = await getDiskCache("meta", rowKey);
-      if (disk) {
-        const json = disk.toString("utf8");
-        sliceCache.set(rowKey, json, SLICE_ROW_TTL);
-        if (json !== "null") rows.push(JSON.parse(json));
-        continue;
-      }
-      uncached.push(sig);
-    }
-
-    if (uncached.length > 0) {
-      const freshRows = await readRowsBySignatures(uncached);
-      const freshMap = new Map<string, Record<string, unknown>>();
-      for (const row of freshRows) {
-        const sig = (row as { __txSignature?: string }).__txSignature;
-        if (sig) {
-          freshMap.set(sig, row);
-          const rowJson = JSON.stringify(row);
-          const rowKey = cacheKey("row", sig);
-          sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
-          setDiskCache("meta", rowKey, rowJson).catch(() => {});
-        }
-      }
-      for (const sig of uncached) {
-        const row = freshMap.get(sig);
-        if (row) rows.push(row);
-      }
-    }
-
-    const sigOrder = new Map(sigs.map((s, i) => [s, i]));
-    rows.sort((a, b) => {
-      const aIdx = sigOrder.get((a as { __txSignature?: string }).__txSignature || "") ?? 999;
-      const bIdx = sigOrder.get((b as { __txSignature?: string }).__txSignature || "") ?? 999;
-      return aIdx - bIdx;
-    });
-
+    const rows = await resolveRowsFromSignatures(sigs);
     return JSON.stringify({ tablePda, rows, count: rows.length });
   }
 
@@ -1015,9 +970,7 @@ tableRouter.post("/:tablePda/notify", async (c) => {
 
 import { contract } from "@iqlabs-official/solana-sdk";
 const accountCoder = new BorshAccountsCoder(contract.IQ_IDL);
-const metaRpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
+const MULTI_ACCOUNT_BATCH = 100;
 
 tableRouter.get("/:tablePda/meta", async (c) => {
   const tablePda = c.req.param("tablePda");
@@ -1047,58 +1000,68 @@ tableRouter.get("/dbroot", async (c) => {
   if (cached) return c.json(JSON.parse(cached));
 
   try {
-    const dbRootSeed = iqlabs.utils.toSeedBytes(DB_ROOT_ID);
-    const dbRootKey = iqlabs.contract.getDbRootPda(Buffer.from(dbRootSeed));
+    const result = await deduped(inflight, key, async () => {
+      const dbRootSeed = iqlabs.utils.toSeedBytes(DB_ROOT_ID);
+      const dbRootKey = iqlabs.contract.getDbRootPda(Buffer.from(dbRootSeed));
 
-    const info = await metaRpc.getAccountInfo(dbRootKey);
-    if (!info) return c.json({ error: "DbRoot not found" }, 404);
+      const info = await withSolanaRpc((conn) => conn.getAccountInfo(dbRootKey));
+      if (!info) return null;
 
-    const decoded = accountCoder.decode("DbRoot", info.data) as any;
+      const decoded = accountCoder.decode("DbRoot", info.data) as any;
 
-    const toHex = (v: any): string => {
-      if (v instanceof Uint8Array) return Buffer.from(v).toString("hex");
-      if (Array.isArray(v)) return Buffer.from(v).toString("hex");
-      if (v?.data && Array.isArray(v.data)) return Buffer.from(v.data).toString("hex");
-      return "";
-    };
+      const toHex = (v: any): string => {
+        if (v instanceof Uint8Array) return Buffer.from(v).toString("hex");
+        if (Array.isArray(v)) return Buffer.from(v).toString("hex");
+        if (v?.data && Array.isArray(v.data)) return Buffer.from(v.data).toString("hex");
+        return "";
+      };
 
-    const rawTableSeeds = decoded.table_seeds ?? decoded.tableSeeds ?? [];
-    const rawGlobalSeeds = decoded.global_table_seeds ?? decoded.globalTableSeeds ?? [];
-    const rawCreators = decoded.table_creators ?? [];
+      const rawTableSeeds = decoded.table_seeds ?? decoded.tableSeeds ?? [];
+      const rawGlobalSeeds = decoded.global_table_seeds ?? decoded.globalTableSeeds ?? [];
+      const rawCreators = decoded.table_creators ?? [];
 
-    const globalHexes = rawGlobalSeeds.map(toHex);
+      const globalHexes: string[] = rawGlobalSeeds.map(toHex);
 
-    // Batch-fetch table names for all global seeds (server-side, avoids N client requests)
-    const tableNames: Record<string, string> = {};
-    await Promise.allSettled(
-      globalHexes.map(async (hex: string) => {
+      // Batch-fetch table names via getMultipleAccountsInfo instead of N single getAccountInfo calls.
+      const tableNames: Record<string, string> = {};
+      const validSeeds: Array<{ hex: string; pda: PublicKey }> = [];
+      for (const hex of globalHexes) {
         try {
           const seedBytes = Buffer.from(hex, "hex");
-          const tablePda = iqlabs.contract.getTablePda(dbRootKey, seedBytes);
-          const tInfo = await metaRpc.getAccountInfo(tablePda);
-          if (tInfo) {
+          validSeeds.push({ hex, pda: iqlabs.contract.getTablePda(dbRootKey, seedBytes) });
+        } catch { /* skip invalid seed */ }
+      }
+
+      const toBuf = (v: any) => Buffer.isBuffer(v) ? v : Buffer.from(v?.data ?? v ?? []);
+      for (let i = 0; i < validSeeds.length; i += MULTI_ACCOUNT_BATCH) {
+        const batch = validSeeds.slice(i, i + MULTI_ACCOUNT_BATCH);
+        const infos = await withSolanaRpc(
+          (conn) => conn.getMultipleAccountsInfo(batch.map((item) => item.pda)),
+        );
+        for (let j = 0; j < batch.length; j++) {
+          const tInfo = infos[j];
+          if (!tInfo) continue;
+          try {
             const tDecoded = accountCoder.decode("Table", tInfo.data) as any;
-            const raw = tDecoded.name;
-            const toBuf = (v: any) => Buffer.isBuffer(v) ? v : Buffer.from(v?.data ?? v ?? []);
-            const name = toBuf(raw).toString("utf8").replace(/\0/g, "");
-            if (name) tableNames[hex] = name;
-          }
-        } catch { /* not a valid table account */ }
-      }),
-    );
+            const name = toBuf(tDecoded.name).toString("utf8").replace(/\0/g, "");
+            if (name) tableNames[batch[j].hex] = name;
+          } catch { /* not a valid table account */ }
+        }
+      }
 
-    const result = {
-      creator: decoded.creator ? new PublicKey(decoded.creator).toBase58() : null,
-      tableSeeds: rawTableSeeds.map(toHex),
-      globalTableSeeds: globalHexes,
-      tableCreators: rawCreators.map((pk: any) =>
-        pk instanceof PublicKey ? pk.toBase58() : new PublicKey(pk).toBase58()
-      ),
-      tableNames,
-    };
+      return {
+        creator: decoded.creator ? new PublicKey(decoded.creator).toBase58() : null,
+        tableSeeds: rawTableSeeds.map(toHex),
+        globalTableSeeds: globalHexes,
+        tableCreators: rawCreators.map((pk: any) =>
+          pk instanceof PublicKey ? pk.toBase58() : new PublicKey(pk).toBase58()
+        ),
+        tableNames,
+      };
+    });
 
-    const json = JSON.stringify(result);
-    dbrootCache.set(key, json, DBROOT_TTL);
+    if (!result) return c.json({ error: "DbRoot not found" }, 404);
+    dbrootCache.set(key, JSON.stringify(result), DBROOT_TTL);
     return c.json(result);
   } catch (e) {
     console.error("[dbroot] failed:", e instanceof Error ? e.message : e);

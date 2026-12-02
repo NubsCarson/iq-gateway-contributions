@@ -1,13 +1,11 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { reader as sdkReader } from "@iqlabs-official/solana-sdk";
 import { MemoryCache } from "../../cache";
+import { withSolanaRpc } from "./reader";
 
 const NULL_MINT = "11111111111111111111111111111111";
-const META_TTL = 5 * 60 * 1000; // 5min — table metadata rarely changes
+const META_TTL = 5 * 60 * 1000; // 5min: table metadata rarely changes
 
-const metaRpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 const metaCache = new MemoryCache<string>(500);
 
 /** Read and decode on-chain table metadata. Returns null if the account
@@ -55,7 +53,7 @@ export async function getTableMetaCached(
 ): Promise<Awaited<ReturnType<typeof readTableMeta>>> {
   const cached = metaCache.get(tablePda);
   if (cached !== null) return JSON.parse(cached);
-  const meta = await readTableMeta(metaRpc, tablePda);
+  const meta = await withSolanaRpc((conn) => readTableMeta(conn, tablePda));
   // Cache the miss too (stored as "null") — callers probe arbitrary pubkeys
   // (e.g. a wallet) to ask "is this a table?", and a wallet decodes to null.
   // Without this, every such probe re-hits RPC.

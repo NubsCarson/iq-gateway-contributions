@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
 
 export const imgRouter = new Hono();
+const inflight = new Map<string, Promise<Buffer | null>>();
 
 imgRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
@@ -12,7 +13,7 @@ imgRouter.get("/:sig", async (c) => {
 
   const cacheKey = `img:${sig}`;
 
-  // Check caches
+  // Check L1 memory and L2 img disk caches
   let buf = imageCache.get(cacheKey);
   if (!buf) {
     const disk = await getDiskCache("img", sig);
@@ -22,15 +23,33 @@ imgRouter.get("/:sig", async (c) => {
     }
   }
 
+  // Reuse shared backfill / /data disk cache entry (meta:data:<sig>) before hitting RPC
+  if (!buf) {
+    const dataDisk = await getDiskCache("meta", `data:${sig}`);
+    if (dataDisk) {
+      try {
+        const entry = JSON.parse(dataDisk.toString("utf8")) as { data?: string | null; metadata?: string };
+        if (typeof entry.data === "string" && entry.data.length > 0) {
+          buf = decodeAssetData(entry.data, entry.metadata);
+          imageCache.set(cacheKey, buf, TTL.IMAGE);
+          await setDiskCache("img", sig, buf);
+        }
+      } catch {}
+    }
+  }
+
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
+      buf = await deduped(inflight, cacheKey, async () => {
+        const { data, metadata } = await readAsset(sig);
+        if (!data) return null;
 
-      buf = decodeAssetData(data);
-
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("img", sig, buf);
+        const decoded = decodeAssetData(data, metadata);
+        imageCache.set(cacheKey, decoded, TTL.IMAGE);
+        await setDiskCache("img", sig, decoded);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("img fetch error:", msg);

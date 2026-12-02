@@ -3,7 +3,6 @@
 // signature (or wraps one inside a /site/<sig>/ URL), returns the sig so
 // the gateway can serve the matching manifest.
 
-import { Connection, PublicKey } from "@solana/web3.js";
 import {
   Record,
   getMultipleRecordsV2,
@@ -11,7 +10,7 @@ import {
   getNameOwner,
   getDomainKeySync,
 } from "@bonfida/spl-name-service";
-import { HELIUS_RPC } from "./helius";
+import { withSolanaRpc } from "./reader";
 import { MemoryCache, getDiskCache, setDiskCache, deduped } from "../../cache";
 
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{86,90}$/;
@@ -19,9 +18,6 @@ const SITE_PATH_RE = /\/site\/([1-9A-HJ-NP-Za-km-z]{86,90})(\/[^\s?#]*)?/;
 const SNS_TTL_MS = 5 * 60 * 1000;
 const NEGATIVE_MARKER = "__none__";
 
-const conn = new Connection(
-  HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com"
-);
 export const snsCache = new MemoryCache<string>(500);
 export const snsInflight = new Map<string, Promise<string>>();
 
@@ -44,7 +40,7 @@ export async function resolveDomainToSig(domain: string): Promise<string | null>
     let found: string | null = null;
     try {
       const probe = [Record.Url, Record.TXT] as const;
-      const recs = await getMultipleRecordsV2(conn, key, [...probe]);
+      const recs = await withSolanaRpc((conn) => getMultipleRecordsV2(conn, key, [...probe]));
       for (const r of recs) {
         // SDK's deserializedContent is unreliable (truncates URL); read content
         // directly from the raw account data: V2 record layout is
@@ -125,7 +121,7 @@ export function resolveDomainOwner(domain: string, fresh = false): Promise<strin
   return cachedDomainLookup("owner", domain, fresh, async () => {
     try {
       const { pubkey } = getDomainKeySync(domain);
-      const { registry } = await getNameOwner(conn, pubkey);
+      const { registry } = await withSolanaRpc((conn) => getNameOwner(conn, pubkey));
       return registry.owner.toBase58();
     } catch (e) {
       return nullIfMissingElseThrow(e);
@@ -137,7 +133,7 @@ export function resolveDomainOwner(domain: string, fresh = false): Promise<strin
 // rather than utf-8-decoding. null if unset/missing.
 async function readSolRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.SOL, { deserialize: true });
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.SOL, { deserialize: true }));
     return res?.deserializedContent?.trim() || null;
   } catch (e) {
     return nullIfMissingElseThrow(e);
@@ -150,7 +146,7 @@ async function readSolRecord(domain: string): Promise<string | null> {
 // truncates URLs — see resolveDomainToSig); the browser extracts the target.
 async function readCnameRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.CNAME);
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.CNAME));
     const data = res?.retrievedRecord?.data;
     const cl = res?.retrievedRecord?.header?.contentLength;
     if (!data || typeof cl !== "number" || cl <= 0 || cl > data.length) return null;
@@ -177,7 +173,7 @@ export function resolveDomainRecord(domain: string, fresh = false): Promise<stri
 // URLs). null if unset/missing.
 async function readUrlRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.Url);
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.Url));
     const data = res?.retrievedRecord?.data;
     const cl = res?.retrievedRecord?.header?.contentLength;
     if (!data || typeof cl !== "number" || cl <= 0 || cl > data.length) return null;
@@ -196,7 +192,7 @@ export function resolveDomainUrl(domain: string, fresh = false): Promise<string 
 // junk char, e.g. "<pda>-"). null if unset/missing.
 async function readTxtRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.TXT, { deserialize: true });
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.TXT, { deserialize: true }));
     return res?.deserializedContent?.trim() || null;
   } catch (e) {
     return nullIfMissingElseThrow(e);

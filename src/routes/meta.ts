@@ -1,8 +1,10 @@
 import { Hono } from "hono";
-import { readAsset, generateETag } from "../chain/solana";
-import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { readAssetMeta, generateETag } from "../chain/solana";
+import { metaCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
 
 export const metaRouter = new Hono();
+
+const inflight = new Map<string, Promise<RawMeta | null>>();
 
 interface RawMeta {
   filename?: string;
@@ -10,6 +12,21 @@ interface RawMeta {
   description?: string;
   attributes?: { trait_type: string; value: string }[];
   filetype?: string;
+}
+
+function parseRawMeta(metadata: string): RawMeta | null {
+  try {
+    const parsed = JSON.parse(metadata);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    // Strip inline payload if present (e.g. from backfilled meta:data:<sig> entries).
+    if ("data" in parsed) {
+      const { data: _ignored, ...rest } = parsed as Record<string, unknown>;
+      return rest as RawMeta;
+    }
+    return parsed as RawMeta;
+  } catch {
+    return null;
+  }
 }
 
 metaRouter.get("/:sig", async (c) => {
@@ -29,7 +46,7 @@ metaRouter.get("/:sig", async (c) => {
       raw = JSON.parse(cached);
     }
 
-    // Check disk cache
+    // Check dedicated /meta disk cache
     if (!raw) {
       const disk = await getDiskCache("meta", sig);
       if (disk) {
@@ -37,17 +54,40 @@ metaRouter.get("/:sig", async (c) => {
         metaCache.set(cacheKey, disk.toString("utf8"), TTL.META_IMMUTABLE);
       }
     }
+
+    // Reuse shared backfill / /data disk cache entry (meta:data:<sig>) to avoid cold RPC
+    if (!raw) {
+      const dataDisk = await getDiskCache("meta", `data:${sig}`);
+      if (dataDisk) {
+        try {
+          const entry = JSON.parse(dataDisk.toString("utf8")) as { metadata?: string };
+          if (typeof entry.metadata === "string" && entry.metadata.length > 0) {
+            raw = parseRawMeta(entry.metadata);
+            if (raw) {
+              const rawStr = JSON.stringify(raw);
+              metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
+              await setDiskCache("meta", sig, rawStr);
+            }
+          }
+        } catch {}
+      }
+    }
   }
 
-  // Fetch from chain
+  // Fetch outer tx metadata only (never downloads full session/linked-list chunks)
   if (!raw) {
     try {
-      const { metadata } = await readAsset(sig);
-      if (!metadata) return c.json({ error: "not found" }, 404);
-      raw = JSON.parse(metadata);
-      const rawStr = JSON.stringify(raw);
-      metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
-      await setDiskCache("meta", sig, rawStr);
+      raw = await deduped(inflight, cacheKey, async () => {
+        const { metadata } = await readAssetMeta(sig);
+        if (!metadata) return null;
+        const parsed = parseRawMeta(metadata);
+        if (!parsed) return null;
+        const rawStr = JSON.stringify(parsed);
+        metaCache.set(cacheKey, rawStr, TTL.META_IMMUTABLE);
+        await setDiskCache("meta", sig, rawStr);
+        return parsed;
+      });
+      if (!raw) return c.json({ error: "not found" }, 404);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "fetch failed";
       console.error("meta fetch error:", msg);
